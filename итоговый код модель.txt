@@ -1,0 +1,1549 @@
+import argparse
+import glob
+import math
+import os
+import re
+import numpy as np
+import pandas as pd
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.chart import BarChart, Reference
+from openpyxl.formatting.rule import CellIsRule
+
+
+PHASE_RANK = {
+    "PHASE3": 4,
+    "PHASE2|PHASE3": 3.5,
+    "PHASE2": 3,
+    "PHASE1|PHASE2": 2,
+    "PHASE1": 1,
+    "EARLY_PHASE1": 0.5,
+}
+
+BASE_YEAR = 2026
+HORIZON_YEARS = 15
+YEARS_LIST = [BASE_YEAR + t for t in range(HORIZON_YEARS)]
+
+KNOWN_MOLECULE_ARCH_OVERRIDE = {
+    "VERVE-102": ("T2_IM", "Трек 2 (РНК/ген/клетки)"),
+    "LY4636581": ("T2_IM", "Трек 2 (РНК/ген/клетки)"),
+}
+
+STOPPED_STATUSES = {"TERMINATED", "WITHDRAWN", "SUSPENDED", "NO_LONGER_AVAILABLE"}
+
+
+def normalize_phase(p):
+    s = str(p).upper().strip()
+    if "PHASE3" in s and "PHASE2" in s:
+        return "PHASE2|PHASE3"
+    if "PHASE3" in s:
+        return "PHASE3"
+    if "PHASE2" in s and "PHASE1" in s:
+        return "PHASE1|PHASE2"
+    if "PHASE2" in s:
+        return "PHASE2"
+    if "EARLY" in s:
+        return "EARLY_PHASE1"
+    return "PHASE1"
+
+
+def norm_disease(d):
+    s = str(d).strip().lower()
+    if not s:
+        return str(d).strip()
+    if any(k in s for k in ["рпж", "простат", "prostat", "mapmr", "mcrpc", "mhspc", "nmcrpc", "кастрац"]):
+        return "РПЖ"
+    if any(k in s for k in ["инфаркт", "ибс", "myocardial", "coronary", "atherosclero", "окс"]):
+        return "Инфаркт / ИБС"
+    return str(d).strip()
+
+
+def filter_by_disease_arg(df, disease_arg):
+    arg = str(disease_arg or "all").strip().lower()
+    if arg in ("all", "все", "оба", "обе", "both", "1,2", "3", ""):
+        return df
+    if arg in ("rpz", "рпж", "1", "prostate"):
+        return df[df["Болезнь"] == "РПЖ"].copy()
+    if arg in ("im", "им", "ибс", "2", "mi", "cad"):
+        return df[df["Болезнь"] == "Инфаркт / ИБС"].copy()
+    return df[df["Болезнь"].str.lower() == arg].copy()
+
+
+PEAK_PROFILES = {
+    "FAST_Y3": ("Быстрый выход (пик 3-й год после запуска)",   3, [0.30, 0.70, 1.00, 1.00, 0.95, 0.85, 0.75, 0.70, 0.65, 0.60, 0.60, 0.60, 0.60]),
+    "STD_Y4":  ("Ускоренный (пик 4-й год после запуска)",      4, [0.20, 0.50, 0.80, 1.00, 1.00, 0.95, 0.85, 0.75, 0.70, 0.65, 0.65, 0.65, 0.65]),
+    "STD_Y5":  ("Стандартный (пик 5-й год после запуска)",     5, [0.15, 0.35, 0.60, 0.85, 1.00, 1.00, 0.90, 0.80, 0.75, 0.70, 0.70, 0.70, 0.70]),
+    "SLOW_Y6": ("Медленный (пик 6-й год: Трек 2 РНК/ген/ВМП)", 6, [0.05, 0.15, 0.35, 0.60, 0.85, 1.00, 1.00, 0.95, 0.90, 0.85, 0.85, 0.85, 0.85]),
+}
+
+ARCHETYPES = {
+    "T1a_RPZ": ("Трек 1а: Таблетки (РПЖ)",         0, 0, "STD_Y4",  0.45, 0.15, 10, 130000, 100, 125, 180, 160,  90, 0.14, 0.08, 0.09, 0.20, 1.00, 0.92),
+    "T1a_IM":  ("Трек 1а: Таблетки (ИМ/ИБС)",      0, 0, "STD_Y5",  0.35, 0.12, 12,   3800,  50,  75, 160,  85,  50, 0.16, 0.10, 0.08, 0.22, 1.00, 0.60),
+    "T1b_RPZ": ("Трек 1б: Инъекции/ADC (РПЖ)",     0, 0, "STD_Y5",  0.35, 0.12,  8, 160000, 120, 150, 220, 240, 160, 0.22, 0.10, 0.10, 0.20, 0.50, 0.90),
+    "T1b_IM":  ("Трек 1б: Инъекции/ADC (ИМ/ИБС)",  0, 0, "STD_Y5",  0.25, 0.10, 12,   4200,  60,  80, 200, 210, 140, 0.22, 0.10, 0.08, 0.22, 0.50, 0.80),
+    "T2_RPZ":  ("Трек 2: РНК/ген/клетки (РПЖ)",    1, 1, "SLOW_Y6", 0.15, 0.06,  1, 4500000,  0,   0, 650, 400, 500, 0.25, 0.10, 0.00, 0.15, 0.50, 1.00),
+    "T2_IM":   ("Трек 2: РНК/ген/клетки (ИМ/ИБС)", 1, 1, "SLOW_Y6", 0.15, 0.06,  1,  650000,  0,   0, 450, 250, 300, 0.25, 0.10, 0.00, 0.15, 0.50, 1.00),
+}
+
+PHASE_PARAMS = {
+    "EARLY_PHASE1":  (0.08, 5),
+    "PHASE1":        (0.10, 5),
+    "PHASE1|PHASE2": (0.15, 4),
+    "PHASE2":        (0.20, 3),
+    "PHASE2|PHASE3": (0.35, 3),
+    "PHASE3":        (0.50, 2),
+}
+
+PTRANS_BY_FIT = {5: 1.00, 4: 0.90, 3: 0.75, 2: 0.50, 1: 0.25, 0: 0.00}
+
+COHORT_TO_RF_ROW = {
+    "mCRPC": 15,
+    "mHSPC": 13,
+    "nmCRPC": 14,
+    "mAPMR": 15,
+    "Локализованный РПЖ": 9,
+    "РПЖ (прочее)": 15,
+    "ИБС / атеросклероз (вторичная профилактика)": 24,
+    "Острый ИМ (AMI)": 23,
+    "ИМ / ИБС (прочее)": 24,
+    "Целевая когорта (иная нозология)": 15,
+}
+
+
+def assign_default_peak_profile(arch, phase, fit):
+    if arch.startswith("T2_"):
+        return "SLOW_Y6"
+    if arch == "T1a_RPZ":
+        if fit >= 5 and phase in ("PHASE2", "PHASE2|PHASE3", "PHASE3"):
+            return "FAST_Y3"
+        return "STD_Y4"
+    return ARCHETYPES[arch][3]
+
+
+def calc_evidence_coef(max_n, mentions):
+    n_bonus = min(0.06, math.log10(max(1, max_n)) * 0.02) if max_n > 0 else 0.0
+    m_bonus = min(0.04, max(0, mentions - 1) * 0.015)
+    return round(min(1.10, max(0.90, 0.95 + n_bonus + m_bonus)), 3)
+
+
+def read_radar(radar_path):
+    p = str(radar_path)
+    if p.lower().endswith((".xlsx", ".xlsm")):
+        try:
+            df = pd.read_excel(p, sheet_name="Все_уникальные_молекулы")
+        except Exception:
+            df = pd.read_excel(p)
+    else:
+        try:
+            df = pd.read_csv(p, sep=None, engine="python", encoding="utf-8-sig")
+        except Exception:
+            df = pd.read_csv(p, sep=None, engine="python")
+    df.columns = [str(c).lstrip("\ufeff").strip() for c in df.columns]
+    return df.astype(object).fillna("")
+
+
+def load_and_prepare_radar(radar_path, min_fit=2, disease_filter="all"):
+    raw = read_radar(radar_path)
+    if "Болезнь" in raw.columns:
+        raw["Болезнь"] = raw["Болезнь"].apply(norm_disease)
+    raw = filter_by_disease_arg(raw, disease_filter)
+
+    flt = raw.copy()
+    if "Релевантность_болезни" in flt.columns:
+        rel = pd.to_numeric(flt["Релевантность_болезни"], errors="coerce").fillna(1)
+        flt = flt[rel > 0].copy()
+
+    flt = flt[pd.to_numeric(flt["Оценка_Fit_0_5"], errors="coerce").fillna(0) >= min_fit].copy()
+    flt["Оценка_Fit_0_5"] = pd.to_numeric(flt["Оценка_Fit_0_5"], errors="coerce").fillna(0).astype(int)
+    flt["Фаза_норм"] = flt["Фаза"].apply(normalize_phase)
+    flt["Фаза_ранг"] = flt["Фаза_норм"].map(PHASE_RANK).fillna(1)
+    if "Кол_во_упоминаний" in flt.columns:
+        flt["Кол_во_упоминаний"] = pd.to_numeric(flt["Кол_во_упоминаний"], errors="coerce").fillna(1).astype(int)
+    else:
+        flt["Кол_во_упоминаний"] = 1
+    if "Выборка_N" in flt.columns:
+        flt["Выборка_N"] = pd.to_numeric(flt["Выборка_N"], errors="coerce").fillna(0)
+    else:
+        flt["Выборка_N"] = 0
+
+    records = []
+    for mol, grp in flt.groupby("Молекула", sort=False):
+        mol_clean = str(mol).strip()
+        if not mol_clean or mol_clean.upper() in ("UNNAMED", "ERROR"):
+            continue
+        top = grp.sort_values(by=["Оценка_Fit_0_5", "Фаза_ранг", "Выборка_N"], ascending=False).iloc[0]
+        disease_raw = str(top.get("Болезнь", "")).strip()
+        disease = norm_disease(disease_raw)
+        cohort_raw = str(top.get("Целевая_когорта", "")).strip()
+        mod = str(top.get("Модальность", "")).strip()
+        route = str(top.get("Способ_введения", "")).strip()
+        fit = int(top["Оценка_Fit_0_5"])
+        phase = str(top["Фаза_норм"])
+        track_raw = str(top.get("Трек", "")).strip()
+        status_raw = str(top.get("Статус_КИ", "")).strip().upper()
+        country_raw = str(top.get("Страна_реестр", "")).strip()
+
+        qa_flags = []
+        cohort_clean = cohort_raw
+        is_rpz = disease == "РПЖ"
+        is_im = disease == "Инфаркт / ИБС"
+
+        if disease_raw != disease:
+            qa_flags.append(f"БОЛЕЗНЬ_НОРМ({disease_raw}→{disease})")
+
+        if is_rpz and any(k in cohort_raw for k in ["ИБС", "ИМ", "AMI"]):
+            qa_flags.append("КОНФЛИКТ_КОГОРТЫ(испр->mCRPC)")
+            cohort_clean = "mCRPC"
+        elif is_im and any(k in cohort_raw for k in ["РПЖ", "mCRPC", "mHSPC", "nmCRPC"]):
+            qa_flags.append("КОНФЛИКТ_КОГОРТЫ(испр->ИБС)")
+            cohort_clean = "ИБС / атеросклероз (вторичная профилактика)"
+
+        if cohort_clean not in COHORT_TO_RF_ROW:
+            if is_rpz:
+                qa_flags.append(f"АВТО_КОГОРТА({cohort_clean}→mCRPC)")
+                cohort_clean = "mCRPC"
+            elif is_im:
+                qa_flags.append(f"АВТО_КОГОРТА({cohort_clean}→ИБС)")
+                cohort_clean = "ИБС / атеросклероз (вторичная профилактика)"
+            else:
+                qa_flags.append("БАЗОВЫЙ_ШАБЛОН(проверить_SAM_и_цену)")
+                cohort_clean = "Целевая когорта (иная нозология)"
+
+        if "не указано" in mod.lower() or not mod:
+            qa_flags.append("ПРОВЕРИТЬ_МОДАЛЬНОСТЬ")
+        if "не указано" in route.lower() or not route:
+            qa_flags.append("УТОЧНИТЬ_ФОРМУ")
+
+        mod_low = mod.lower()
+        route_low = route.lower()
+        combined_form = f"{mod_low} {route_low}"
+
+        is_track2 = (
+            any(k in combined_form for k in ["клеточ", "генн", "рнк", "mrna", "sirna", "car-t", "бмкп"])
+            or "трек 2" in track_raw.lower()
+        )
+        is_biologic_or_adc = any(k in mod_low for k in ["adc", "конъюгат", "антител", "mab", "белок", "пептид"])
+        is_oral = any(k in combined_form for k in ["таблет", "капсул", "перорал", "внутрь", "oral"])
+        is_injectable = any(k in combined_form for k in ["инъекц", "внутривен", "подкож", "инфуз", "в/в", "п/к"])
+
+        if mol_clean.upper() in KNOWN_MOLECULE_ARCH_OVERRIDE:
+            arch, track_std = KNOWN_MOLECULE_ARCH_OVERRIDE[mol_clean.upper()]
+            qa_flags.append(f"СПРАВОЧНИК_МОДАЛЬНОСТИ({arch})")
+        elif is_track2:
+            arch = "T2_IM" if is_im else "T2_RPZ"
+            track_std = "Трек 2 (РНК/ген/клетки)"
+        elif is_oral and not is_biologic_or_adc:
+            arch = "T1a_IM" if is_im else "T1a_RPZ"
+            track_std = "Трек 1а (Таблетки)"
+            if is_injectable:
+                qa_flags.append("КОМБИНИРОВАННАЯ_ФОРМА(выбран_T1a)")
+        elif "малая молекула" in mod_low and not is_injectable:
+            arch = "T1a_IM" if is_im else "T1a_RPZ"
+            track_std = "Трек 1а (Таблетки)"
+            qa_flags.append("ФОРМА_ПО_УМОЛЧАНИЮ(T1a)")
+        else:
+            arch = "T1b_IM" if is_im else "T1b_RPZ"
+            track_std = "Трек 1б (Инъекции/ADC)"
+
+        is_stopped = any(st in status_raw for st in STOPPED_STATUSES)
+        if is_stopped:
+            qa_flags.append(f"ОСТАНОВЛЕНО_КИ({status_raw}->PoS=0)")
+
+        peak_prof = assign_default_peak_profile(arch, phase, fit)
+        mentions_sum = int(grp["Кол_во_упоминаний"].sum())
+        max_n_val = int(grp["Выборка_N"].max())
+        ev_coef = calc_evidence_coef(max_n_val, mentions_sum)
+
+        records.append({
+            "Молекула": mol_clean,
+            "Болезнь": disease,
+            "Когорта_исх": cohort_raw,
+            "Когорта_расч": cohort_clean,
+            "Фаза": phase,
+            "Fit": fit,
+            "Модальность": mod,
+            "Способ_введения": route,
+            "Архетип": arch,
+            "Профиль_пика": peak_prof,
+            "Патент_до": 2039,
+            "Трек_модели": track_std,
+            "Спонсор": str(top.get("Спонсор_или_Журнал", "")),
+            "Страна_реестр": country_raw,
+            "Статус_КИ": status_raw or "ACTIVE",
+            "Остановлено": int(is_stopped),
+            "ID_источники": "; ".join(grp["ID"].astype(str).unique()) if "ID" in grp.columns else "",
+            "Упоминаний": mentions_sum,
+            "Макс_N": max_n_val,
+            "Коэф_доказательности": ev_coef,
+            "QA_Статус": "ОК" if not qa_flags else "; ".join(qa_flags),
+        })
+
+    return raw, pd.DataFrame(records)
+
+
+def load_rf_baseline(rf_xlsx):
+    wb_rf = openpyxl.load_workbook(rf_xlsx, data_only=True)
+    ws_coh = wb_rf["Когорты_РФ"]
+    ws_prc = wb_rf["Рынок_РФ_Цены_Патенты"]
+    cohorts = [list(row) for row in ws_coh.iter_rows(values_only=True)]
+    prices = [list(row) for row in ws_prc.iter_rows(values_only=True)]
+    return cohorts, prices
+
+
+def evaluate_and_sort_candidates(cand_df, cohorts_raw, prices_raw):
+    """Рассчитывает экономику кандидатов и сортирует их по интегральному рейтингу (0–100)."""
+    if cand_df.empty:
+        return cand_df
+
+    def _excel_npv(rate, cf_list):
+        return sum(cf / ((1.0 + rate) ** (i + 1)) for i, cf in enumerate(cf_list))
+
+    coh_sam = {}
+    for c_name, rf_r in COHORT_TO_RF_ROW.items():
+        idx_c = rf_r - 5
+        if 0 <= idx_c < len(cohorts_raw) and len(cohorts_raw[idx_c]) >= 3:
+            val = cohorts_raw[idx_c][2]
+            if isinstance(val, (int, float)):
+                coh_sam[c_name] = float(val)
+        if c_name not in coh_sam:
+            coh_sam[c_name] = 39089.0 if ("ИБС" in c_name or "ИМ" in c_name or "AMI" in c_name) else 14000.0
+
+    rpz_prices, im_prices = [], []
+    for rvals in prices_raw:
+        if not rvals or rvals[0] is None:
+            continue
+        dis_cell = str(rvals[0]).strip()
+        prc_cell = rvals[9] if len(rvals) > 9 else None
+        if isinstance(prc_cell, (int, float)):
+            if dis_cell == "РПЖ":
+                rpz_prices.append(float(prc_cell))
+            elif "Инфаркт" in dis_cell:
+                im_prices.append(float(prc_cell))
+    max_znvlp = {
+        "РПЖ": max(rpz_prices) if rpz_prices else 200000.0,
+        "Инфаркт / ИБС": max(im_prices) if im_prices else 50000.0,
+    }
+
+    rnpv_gov_list = []
+    npv_gov_list = []
+    mkt_norm_list = []
+
+    for _, row in cand_df.iterrows():
+        dis = row["Болезнь"]
+        coh = row["Когорта_расч"]
+        ph = row["Фаза"]
+        fit = int(row["Fit"])
+        arch_code = row["Архетип"]
+        peak_code = row["Профиль_пика"]
+        pat_exp = int(row["Патент_до"])
+        ev_coef = float(row["Коэф_доказательности"])
+        is_stopped = int(row.get("Остановлено", 0)) == 1
+
+        a = ARCHETYPES[arch_code]
+        is_t2 = (a[1] == 1)
+        add_ttm = a[2]
+        sam_share = a[4]
+        som_peak = a[5]
+        course = a[6]
+        price_2026 = a[7]
+        upfront = a[8]
+        milestones = a[9]
+        rd_tot = a[10]
+        eq_2026 = a[11]
+        cl_2026 = a[12]
+        raw_pct = a[13]
+        prod_pct = a[14]
+        roy_pct = a[15]
+        sga_pct = a[16]
+        mod_coef = a[17]
+        mkt_rf = 1.0 if coh == "Острый ИМ (AMI)" else a[18]
+
+        pos_ph, base_ttm = PHASE_PARAMS[ph]
+        ttm = base_ttm + add_ttm
+        launch_yr = 2026 + ttm
+        _, _, curve = PEAK_PROFILES[peak_code]
+        sam_base = coh_sam.get(coh, 14000.0)
+        pos_eff = 0.0 if is_stopped else (pos_ph * PTRANS_BY_FIT.get(fit, 0.5) * mod_coef)
+
+        if is_t2:
+            mkt_norm_list.append(70.0)
+        elif price_2026 <= max_znvlp.get(dis, 200000.0):
+            mkt_norm_list.append(100.0)
+        else:
+            mkt_norm_list.append(30.0)
+
+        rev_b = np.zeros(HORIZON_YEARS)
+        rev = np.zeros(HORIZON_YEARS)
+        raw_c = np.zeros(HORIZON_YEARS)
+        opex_c = np.zeros(HORIZON_YEARS)
+        ebitda = np.zeros(HORIZON_YEARS)
+        eq_inv = np.zeros(HORIZON_YEARS)
+        cl_inv = np.zeros(HORIZON_YEARS)
+        rd_t = np.zeros(HORIZON_YEARS)
+
+        for t, yr in enumerate(YEARS_LIST):
+            if yr >= launch_yr:
+                sc = curve[min(yr - launch_yr, len(curve) - 1)]
+                rev_b[t] = (round(sam_base * sam_share, 0) * som_peak * ev_coef * course * price_2026 * mkt_rf / 1e6) * sc
+            v_loe = (1.0 - 0.50) if yr > pat_exp else 1.0
+            p_loe = (1.0 - 0.40) if yr > pat_exp else 1.0
+            g_p = 0.06 if is_t2 else 0.04
+            rev[t] = rev_b[t] * ((1.0 + g_p) ** t) * v_loe * p_loe
+            raw_c[t] = -rev_b[t] * v_loe * raw_pct * ((1.075) ** t)
+            opex_c[t] = -rev_b[t] * v_loe * (prod_pct + sga_pct) * ((1.06) ** t) - rev[t] * roy_pct
+            ebitda[t] = rev[t] + raw_c[t] + opex_c[t]
+
+            if launch_yr <= 2027:
+                if yr == 2026:
+                    eq_inv[t] = -1.0 * eq_2026
+                    cl_inv[t] = -1.0 * cl_2026
+            else:
+                if yr == launch_yr - 2:
+                    eq_inv[t] = -0.3 * eq_2026 * ((1.08) ** t)
+                    cl_inv[t] = -0.3 * cl_2026 * ((1.08) ** t)
+                elif yr == launch_yr - 1:
+                    eq_inv[t] = -0.7 * eq_2026 * ((1.08) ** t)
+                    cl_inv[t] = -0.7 * cl_2026 * ((1.08) ** t)
+
+            if yr < launch_yr:
+                rd_t[t] = -rd_tot / ttm
+
+        cap_base = upfront + milestones - eq_inv.sum() - cl_inv.sum()
+        da = np.array([-cap_base / 7.0 if (launch_yr <= yr < launch_yr + 7) else 0.0 for yr in YEARS_LIST])
+        ebit = ebitda + da + rd_t
+
+        nwc = rev * 0.15
+        dnwc = np.array([-nwc[0]] + [-(nwc[t] - nwc[t - 1]) for t in range(1, HORIZON_YEARS)])
+        pre = np.array([-((upfront if yr == 2026 else 0.0) + (rd_tot / ttm if yr < launch_yr else 0.0)) for yr in YEARS_LIST])
+
+        cap_base_g = upfront + milestones - eq_inv.sum() - cl_inv.sum() * (1.0 - 0.40)
+        da_g = np.array([-cap_base_g / 7.0 if (launch_yr <= yr < launch_yr + 7) else 0.0 for yr in YEARS_LIST])
+        rd_g = np.array([-(rd_tot / ttm) * (1.0 - 0.50) if yr < launch_yr else 0.0 for yr in YEARS_LIST])
+        ebit_g = (ebitda + da_g + rd_g) if is_t2 else ebit.copy()
+        pre_g = (
+            np.array([-((upfront if yr == 2026 else 0.0) + ((rd_tot / ttm) * 0.50 if yr < launch_yr else 0.0)) for yr in YEARS_LIST])
+            if is_t2
+            else pre.copy()
+        )
+        post_g = (
+            np.array([-(milestones if yr == launch_yr - 1 else 0.0) + eq_inv[t] + cl_inv[t] * 0.60 for t, yr in enumerate(YEARS_LIST)])
+            if is_t2
+            else np.array([-(milestones if yr == launch_yr - 1 else 0.0) + eq_inv[t] + cl_inv[t] for t, yr in enumerate(YEARS_LIST)])
+        )
+
+        gloss = np.zeros(HORIZON_YEARS)
+        gtax = np.zeros(HORIZON_YEARS)
+        for t in range(HORIZON_YEARS):
+            if t == 0:
+                gloss[t] = max(0.0, -ebit_g[t])
+                gtax[t] = -max(0.0, ebit_g[t]) * 0.25
+            else:
+                if ebit_g[t] < 0:
+                    gloss[t] = gloss[t - 1] - ebit_g[t]
+                    gtax[t] = 0.0
+                else:
+                    used = min(gloss[t - 1], ebit_g[t] * 0.50)
+                    gloss[t] = gloss[t - 1] - used
+                    gtax[t] = -(ebit_g[t] - used) * 0.25
+
+        gfcf = ebitda + gtax + dnwc + pre_g + post_g
+        pv_pre_g = pre_g[0] + _excel_npv(0.07, pre_g[1:])
+        npv_g = gfcf[0] + _excel_npv(0.07, gfcf[1:])
+        rnpv_g = pv_pre_g + pos_eff * (npv_g - pv_pre_g)
+        npv_gov_list.append(npv_g)
+        rnpv_gov_list.append(rnpv_g)
+
+    df_sorted = cand_df.copy()
+    df_sorted["_npv_g"] = npv_gov_list
+    df_sorted["_rnpv_g"] = rnpv_gov_list
+    min_r, max_r = df_sorted["_rnpv_g"].min(), df_sorted["_rnpv_g"].max()
+    if max_r == min_r:
+        econ_norm = pd.Series([50.0] * len(df_sorted), index=df_sorted.index)
+    else:
+        econ_norm = (df_sorted["_rnpv_g"] - min_r) / (max_r - min_r) * 100.0
+    fit_norm = df_sorted["Fit"] / 5.0 * 100.0
+    mkt_norm = pd.Series(mkt_norm_list, index=df_sorted.index)
+    df_sorted["_score"] = 0.50 * econ_norm + 0.30 * fit_norm + 0.20 * mkt_norm
+
+    df_sorted = (
+        df_sorted.sort_values(by=["_score", "_rnpv_g"], ascending=[False, False])
+        .reset_index(drop=True)
+    )
+    df_sorted["_rank"] = np.arange(1, len(df_sorted) + 1)
+    return df_sorted
+
+
+def compare_with_previous_slice(curr_df, prev_df):
+    """Сопоставляет текущий срез с предыдущим по (Болезнь, Молекула) и формирует статус изменений."""
+    if prev_df is None or prev_df.empty:
+        out = curr_df.copy()
+        out["Пред_ранг"] = "—"
+        out["Сдвиг_ранга"] = "—"
+        out["Пред_Fit"] = "—"
+        out["Пред_Фаза"] = "—"
+        out["Пред_N"] = "—"
+        out["Пред_rNPV_7"] = None
+        out["Дельта_rNPV_7"] = None
+        out["Пред_рейтинг"] = None
+        out["Дельта_рейтинга"] = None
+        out["Событие_среза"] = "Базовый срез"
+        return out, pd.DataFrame()
+
+    prev_lookup = {}
+    for _, r in prev_df.iterrows():
+        key = (r["Болезнь"], str(r["Молекула"]).strip().upper())
+        prev_lookup[key] = r
+
+    curr_keys = set()
+    enriched_rows = []
+    for _, r in curr_df.iterrows():
+        key = (r["Болезнь"], str(r["Молекула"]).strip().upper())
+        curr_keys.add(key)
+        row_d = r.to_dict()
+
+        if key not in prev_lookup:
+            row_d["Пред_ранг"] = "Новый"
+            row_d["Сдвиг_ранга"] = "NEW"
+            row_d["Пред_Fit"] = "—"
+            row_d["Пред_Фаза"] = "—"
+            row_d["Пред_N"] = "—"
+            row_d["Пред_rNPV_7"] = None
+            row_d["Дельта_rNPV_7"] = None
+            row_d["Пред_рейтинг"] = None
+            row_d["Дельта_рейтинга"] = None
+            row_d["Событие_среза"] = "Новый кандидат в выпуске"
+        else:
+            pr = prev_lookup[key]
+            rank_diff = int(pr["_rank"]) - int(r["_rank"])
+            score_diff = float(r["_score"]) - float(pr["_score"])
+            rnpv_diff = float(r["_rnpv_g"]) - float(pr["_rnpv_g"])
+
+            row_d["Пред_ранг"] = int(pr["_rank"])
+            row_d["Сдвиг_ранга"] = f"+{rank_diff}" if rank_diff > 0 else (str(rank_diff) if rank_diff < 0 else "0")
+            row_d["Пред_Fit"] = int(pr["Fit"])
+            row_d["Пред_Фаза"] = str(pr["Фаза"])
+            row_d["Пред_N"] = int(pr["Макс_N"])
+            row_d["Пред_rNPV_7"] = float(pr["_rnpv_g"])
+            row_d["Дельта_rNPV_7"] = rnpv_diff
+            row_d["Пред_рейтинг"] = float(pr["_score"])
+            row_d["Дельта_рейтинга"] = score_diff
+
+            events = []
+            if int(r.get("Остановлено", 0)) == 1 and int(pr.get("Остановлено", 0)) == 0:
+                events.append("КИ остановлено (PoS=0)")
+            if str(r["Фаза"]) != str(pr["Фаза"]):
+                events.append(f"Фаза: {pr['Фаза']}→{r['Фаза']}")
+            if int(r["Fit"]) != int(pr["Fit"]):
+                events.append(f"Fit: {pr['Fit']}→{r['Fit']}")
+            if int(r["Макс_N"]) != int(pr["Макс_N"]):
+                events.append(f"N: {pr['Макс_N']}→{r['Макс_N']}")
+
+            if not events:
+                if abs(score_diff) >= 0.5:
+                    prefix = "Рост приоритета" if score_diff > 0 else "Снижение приоритета"
+                    events.append(f"{prefix} (пересчёт базы)")
+                else:
+                    events.append("Без изменений")
+            row_d["Событие_среза"] = "; ".join(events)
+
+        enriched_rows.append(row_d)
+
+    dropped_rows = []
+    for _, pr in prev_df.iterrows():
+        key = (pr["Болезнь"], str(pr["Молекула"]).strip().upper())
+        if key not in curr_keys:
+            dropped_rows.append({
+                "Молекула": pr["Молекула"],
+                "Болезнь": pr["Болезнь"],
+                "Трек_модели": pr["Трек_модели"],
+                "Фаза": pr["Фаза"],
+                "Fit": int(pr["Fit"]),
+                "Макс_N": int(pr["Макс_N"]),
+                "Пред_ранг": int(pr["_rank"]),
+                "Пред_rNPV_7": float(pr["_rnpv_g"]),
+                "Пред_рейтинг": float(pr["_score"]),
+                "Статус_выбытия": "Нет новых событий в текущем периоде",
+            })
+
+    return pd.DataFrame(enriched_rows), pd.DataFrame(dropped_rows)
+
+
+def build_excel(radar_path, rf_xlsx, out_xlsx, min_fit=2, disease_filter="all", prev_radar_path=None):
+    raw_radar, cand_df = load_and_prepare_radar(radar_path, min_fit=min_fit, disease_filter=disease_filter)
+    cohorts_raw, prices_raw = load_rf_baseline(rf_xlsx)
+    cand_df = evaluate_and_sort_candidates(cand_df, cohorts_raw, prices_raw)
+
+    prev_cand_df = None
+    if prev_radar_path and os.path.exists(prev_radar_path):
+        _, prev_raw_cand = load_and_prepare_radar(prev_radar_path, min_fit=min_fit, disease_filter=disease_filter)
+        if not prev_raw_cand.empty:
+            prev_cand_df = evaluate_and_sort_candidates(prev_raw_cand, cohorts_raw, prices_raw)
+
+    cand_df, dropped_df = compare_with_previous_slice(cand_df, prev_cand_df)
+    n_cand = len(cand_df)
+
+    if n_cand == 0:
+        raise ValueError(f"Нет кандидатов для построения модели (min_fit={min_fit}, disease={disease_filter}).")
+
+    wb = openpyxl.Workbook()
+    wb.calculation.calcMode = "auto"
+    wb.calculation.fullCalcOnLoad = True
+    wb.remove(wb.active)
+
+    NAVY, SLATE, SUBHDR, ZEBRA, INPUT_BG = "1F3864", "2F5597", "D9E1F2", "F7F9FC", "EEF4FB"
+    GREEN_BG, RED_BG, AMBER_BG, BORDER_CLR = "E2EFDA", "FCE4D6", "FFF2CC", "D0D7DE"
+
+    thin = Side(border_style="thin", color=BORDER_CLR)
+    med_navy = Side(border_style="medium", color=NAVY)
+    b_all = Border(left=thin, right=thin, top=thin, bottom=thin)
+    b_tot = Border(top=thin, bottom=med_navy, left=thin, right=thin)
+
+    f_title = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+    f_sub = Font(name="Calibri", size=10, italic=True, color="D9E1F2")
+    f_sec = Font(name="Calibri", size=11, bold=True, color=NAVY)
+    f_hdr = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    f_hdr_d = Font(name="Calibri", size=10, bold=True, color=NAVY)
+    f_reg = Font(name="Calibri", size=10, color="1F2328")
+    f_bold = Font(name="Calibri", size=10, bold=True, color="1F2328")
+    f_inp = Font(name="Calibri", size=10, bold=True, color="0044CC")
+    f_note = Font(name="Calibri", size=9, italic=True, color="57606A")
+
+    fl_navy = PatternFill("solid", fgColor=NAVY)
+    fl_slate = PatternFill("solid", fgColor=SLATE)
+    fl_sub = PatternFill("solid", fgColor=SUBHDR)
+    fl_zeb = PatternFill("solid", fgColor=ZEBRA)
+    fl_inp = PatternFill("solid", fgColor=INPUT_BG)
+    fl_grn = PatternFill("solid", fgColor=GREEN_BG)
+    fl_red = PatternFill("solid", fgColor=RED_BG)
+    fl_amb = PatternFill("solid", fgColor=AMBER_BG)
+
+    al_l = Alignment(horizontal="left", vertical="center", wrap_text=True)
+    al_r = Alignment(horizontal="right", vertical="center", wrap_text=True)
+    al_c = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    def banner(ws, max_c, t, st):
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=max_c)
+        ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=max_c)
+        c1 = ws.cell(1, 1, t); c1.font = f_title; c1.fill = fl_navy
+        c1.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        c2 = ws.cell(2, 1, st); c2.font = f_sub; c2.fill = fl_navy
+        c2.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws.row_dimensions[1].height = 28
+        ws.row_dimensions[2].height = 20
+
+    ws_dash = wb.create_sheet("Дашборд_Рейтинг")
+    ws_cmp = wb.create_sheet("Динамика_срезов")
+    ws_pre = wb.create_sheet("Пресеты_и_Допущения")
+    ws_reg = wb.create_sheet("Реестр_кандидатов")
+    ws_pnl = wb.create_sheet("P&L_и_Денежный_поток")
+    ws_exp = wb.create_sheet("Экспорт_для_кода")
+    ws_rf = wb.create_sheet("БД_РФ_Справочник")
+    ws_rad = wb.create_sheet("Радар_исходник")
+
+    for ws in wb.worksheets:
+        ws.views.sheetView[0].showGridLines = True
+
+    banner(ws_rf, 14, "СПРАВОЧНИК БАЗЫ ДАННЫХ РФ",
+           "Автоимпорт из Izvarino_RF_Baseline_2026 (Когорты_РФ + Рынок_РФ_Цены_Патенты).")
+
+    ws_rf.cell(4, 1, "1. Эпидемиология и целевые когорты РФ").font = f_sec
+    for idx, rvals in enumerate(cohorts_raw):
+        r = 5 + idx
+        ws_rf.row_dimensions[r].height = 22 if idx == 0 else 19
+        for c, v in enumerate(rvals, 1):
+            cell = ws_rf.cell(r, c, v); cell.border = b_all
+            if idx == 0:
+                cell.font = f_hdr; cell.fill = fl_slate; cell.alignment = al_c
+            else:
+                cell.font = f_bold if c == 3 else f_reg
+                if idx % 2 == 0: cell.fill = fl_zeb
+                cell.alignment = al_r if c == 3 else al_l
+                if c == 3 and isinstance(v, (int, float)): cell.number_format = "#,##0"
+
+    p_start = 5 + len(cohorts_raw) + 2
+    ws_rf.cell(p_start - 1, 1, "2. Цены ЖНВЛП РФ (₽/мес без НДС и с НДС 10%) и конкуренция").font = f_sec
+    for idx, rvals in enumerate(prices_raw):
+        r = p_start + idx
+        ws_rf.row_dimensions[r].height = 24 if idx == 0 else 19
+        for c, v in enumerate(rvals, 1):
+            cell = ws_rf.cell(r, c, v); cell.border = b_all
+            if idx == 0:
+                cell.font = f_hdr; cell.fill = fl_slate; cell.alignment = al_c
+            else:
+                cell.font = f_reg
+                if idx % 2 == 0: cell.fill = fl_zeb
+                cell.alignment = al_r if c in (5, 6, 9, 10, 11, 12) else al_l
+                if c in (5, 6, 9, 10, 11, 12) and isinstance(v, (int, float)): cell.number_format = "#,##0"
+
+    for i, w in enumerate([18, 34, 16, 15, 13, 13, 24, 28, 15, 15, 15, 15, 18, 22, 22], 1):
+        ws_rf.column_dimensions[get_column_letter(i)].width = w
+    ws_rf.freeze_panes = "A6"
+
+    hdr_row = None
+    for r in range(1, len(prices_raw) + 1):
+        if str(prices_raw[r - 1][0]).strip() == "Болезнь":
+            hdr_row = r; break
+    if hdr_row is None:
+        hdr_row = 1
+    rpz_rows = [p_start + i for i in range(hdr_row, len(prices_raw)) if str(prices_raw[i][0]).strip() == "РПЖ"]
+    im_rows = [p_start + i for i in range(hdr_row, len(prices_raw)) if "Инфаркт" in str(prices_raw[i][0])]
+    if not rpz_rows: rpz_rows = [p_start + hdr_row]
+    if not im_rows: im_rows = [p_start + hdr_row]
+    rpz_min_r, rpz_max_r = min(rpz_rows), max(rpz_rows)
+    im_min_r, im_max_r = min(im_rows), max(im_rows)
+
+    banner(ws_rad, len(raw_radar.columns), f"ИСХОДНАЯ ВЫГРУЗКА ТЕКУЩЕГО СРЕЗА ({len(raw_radar)} записей)",
+           f"Текущий файл: {os.path.basename(str(radar_path))} | Предыдущий: {os.path.basename(str(prev_radar_path)) if prev_radar_path else 'не задан'}.")
+    for c, col_name in enumerate(raw_radar.columns, 1):
+        cell = ws_rad.cell(4, c, col_name)
+        cell.font = f_hdr; cell.fill = fl_slate; cell.alignment = al_c; cell.border = b_all
+    ws_rad.row_dimensions[4].height = 24
+    for r_i, (_, row) in enumerate(raw_radar.iterrows()):
+        rr = 5 + r_i
+        for c, col_name in enumerate(raw_radar.columns, 1):
+            cell = ws_rad.cell(rr, c, row[col_name])
+            cell.font = f_reg; cell.border = b_all; cell.alignment = al_l
+    for c in range(1, len(raw_radar.columns) + 1):
+        ws_rad.column_dimensions[get_column_letter(c)].width = 18
+    ws_rad.freeze_panes = "B5"
+
+    banner(ws_pre, 20, "ПРЕСЕТЫ, ИНФЛЯЦИЯ, ПАТЕНТНЫЙ ОБРЫВ И ПРОФИЛИ ПИКОВ (2026–2040)",
+           "Синие ячейки — изменяемые параметры. Формулы защищены от сдвига года запуска (2027–2035) и Fit = 0.")
+
+    ws_pre.cell(4, 1, "А. Макроэкономика, дифференцированная инфляция и патентный обрыв (LOE)").font = f_sec
+    for c, h in enumerate(["Параметр", "Значение", "Комментарий / экономический смысл"], 1):
+        cell = ws_pre.cell(5, c, h)
+        cell.font = f_hdr; cell.fill = fl_slate; cell.alignment = al_c; cell.border = b_all
+    ws_pre.merge_cells("C5:T5")
+
+    macros = [
+        ("Рыночная ставка дисконтирования (WACC)",      0.18,  "0.0%", "Базовая стоимость капитала РФ без льгот"),
+        ("Налог на прибыль (РФ с 2025 г.)",             0.25,  "0.0%", "Применяется к EBIT после переноса убытков"),
+        ("Льготная ставка WACC (заём ФРП)",             0.07,  "0.0%", "Смешанная ставка с льготным займом ФРП 3–5%"),
+        ("Субсидия Минпромторга на R&D (Трек 2)",       0.50,  "0.0%", "Софинансирование НИОКР и КИ для Трека 2"),
+        ("Грант на чистые помещения GMP (Трек 2)",      0.40,  "0.0%", "Только на СМР/чистые помещения класса A/B"),
+        ("Норматив оборотного капитала (NWC)",          0.15,  "0.0%", "Доля от номинальной выручки (44-ФЗ)"),
+        ("Лимит списания убытка (ст. 283 НК РФ)",       0.50,  "0.0%", "Не более 50% налоговой базы в год"),
+        ("Инфляция цены ЖНВЛП в год (Трек 1)",          0.04,  "0.0%", "Индексация предельных цен ЖНВЛП"),
+        ("Инфляция цены БМКП в год (Трек 2)",           0.06,  "0.0%", "Рост цены вне ЖНВЛП (индекс Ласпейреса RNC)"),
+        ("Инфляция сырья и субстанции АФС в год",       0.075, "0.0%", "Валютный рост стоимости АФС"),
+        ("Инфляция производства и SG&A в год",          0.06,  "0.0%", "Индексация зарплат, энергетики"),
+        ("Инфляция оборудования и СМР (CAPEX) в год",   0.08,  "0.0%", "Удорожание линии от 2026"),
+        ("Падение цены после патента (LOE)",           -0.40,  "0.0%", "Снижение цены при выходе дженериков"),
+        ("Падение доли рынка SOM после патента (LOE)", -0.50,  "0.0%", "Потеря половины пациентов"),
+    ]
+    for i, (lbl, val, nf, comm) in enumerate(macros):
+        r = 6 + i
+        ws_pre.row_dimensions[r].height = 19
+        c1 = ws_pre.cell(r, 1, lbl); c1.font = f_reg; c1.alignment = al_l; c1.border = b_all
+        c2 = ws_pre.cell(r, 2, val); c2.font = f_inp; c2.fill = fl_inp
+        c2.alignment = al_r; c2.number_format = nf; c2.border = b_all
+        ws_pre.merge_cells(start_row=r, start_column=3, end_row=r, end_column=20)
+        ck = ws_pre.cell(r, 3, comm); ck.font = f_note; ck.alignment = al_l; ck.border = b_all
+
+    ws_pre.cell(21, 1, "А2. Профили выхода на пик после запуска (Y1–Y13)").font = f_sec
+    prof_hdrs = ["Код профиля", "Описание", "Год пика"] + [f"Y{k}" for k in range(1, 14)]
+    ws_pre.row_dimensions[22].height = 24
+    for c, h in enumerate(prof_hdrs, 1):
+        cell = ws_pre.cell(22, c, h)
+        cell.font = f_hdr; cell.fill = fl_slate; cell.alignment = al_c; cell.border = b_all
+    for i, (pcode, (pdesc, pyear, pvals)) in enumerate(PEAK_PROFILES.items()):
+        r = 23 + i
+        ws_pre.row_dimensions[r].height = 20
+        c1 = ws_pre.cell(r, 1, pcode); c1.font = f_bold; c1.border = b_all; c1.alignment = al_l
+        c2 = ws_pre.cell(r, 2, pdesc); c2.font = f_reg; c2.border = b_all; c2.alignment = al_l
+        c3 = ws_pre.cell(r, 3, pyear); c3.font = f_bold; c3.fill = fl_sub; c3.border = b_all; c3.alignment = al_c
+        for j, v in enumerate(pvals):
+            cc = ws_pre.cell(r, 4 + j, v)
+            cc.font = f_inp; cc.fill = fl_inp; cc.border = b_all; cc.alignment = al_r; cc.number_format = "0%"
+
+    ws_pre.cell(28, 1, "Б. PoS и срок разработки по фазе КИ").font = f_sec
+    ws_pre.cell(28, 5, "В. Трансфер от Fit").font = f_sec
+    ws_pre.cell(28, 8, "Г. Веса рейтинга").font = f_sec
+    ws_pre.cell(28, 11, "Д. Потолки ЖНВЛП из БД РФ").font = f_sec
+
+    for c, h in [(1, "Фаза КИ"), (2, "PoS фазы"), (3, "Срок до запуска (лет)"),
+                 (5, "Оценка Fit"), (6, "P_трансфера"),
+                 (8, "Компонент"), (9, "Вес"),
+                 (11, "Болезнь"), (12, "Макс. ЖНВЛП (₽)"), (13, "Медиана РУ")]:
+        cell = ws_pre.cell(29, c, h)
+        cell.font = f_hdr; cell.fill = fl_slate; cell.alignment = al_c; cell.border = b_all
+
+    for i, (ph, (pv, ttm)) in enumerate(PHASE_PARAMS.items()):
+        r = 30 + i
+        c1 = ws_pre.cell(r, 1, ph); c1.font = f_bold; c1.border = b_all; c1.alignment = al_l
+        c2 = ws_pre.cell(r, 2, pv); c2.font = f_inp; c2.fill = fl_inp; c2.border = b_all
+        c2.alignment = al_r; c2.number_format = "0%"
+        c3 = ws_pre.cell(r, 3, ttm); c3.font = f_inp; c3.fill = fl_inp; c3.border = b_all
+        c3.alignment = al_c; c3.number_format = "0"
+
+    for i, (fv, pt) in enumerate([(5, 1.00), (4, 0.90), (3, 0.75), (2, 0.50), (1, 0.25), (0, 0.00)]):
+        r = 30 + i
+        c1 = ws_pre.cell(r, 5, fv); c1.font = f_bold; c1.border = b_all; c1.alignment = al_c
+        c2 = ws_pre.cell(r, 6, pt); c2.font = f_inp; c2.fill = fl_inp; c2.border = b_all
+        c2.alignment = al_r; c2.number_format = "0%"
+
+    for i, (wl, wv) in enumerate([
+        ("Экономика (rNPV гос.)", 0.50),
+        ("Стратегический Fit (радар)", 0.30),
+        ("Рыночная доступность (ЖНВЛП)", 0.20),
+        ("Проверка суммы весов", "=SUM(I30:I32)"),
+    ]):
+        r = 30 + i
+        c1 = ws_pre.cell(r, 8, wl); c1.font = f_bold if i == 3 else f_reg; c1.border = b_all; c1.alignment = al_l
+        c2 = ws_pre.cell(r, 9, wv); c2.font = f_bold if i == 3 else f_inp
+        c2.fill = fl_sub if i == 3 else fl_inp; c2.border = b_all; c2.alignment = al_r; c2.number_format = "0%"
+
+    for i, (dis, f_max, f_ru) in enumerate([
+        ("РПЖ", f"=MAX(БД_РФ_Справочник!$J${rpz_min_r}:$J${rpz_max_r})",
+                f"=MEDIAN(БД_РФ_Справочник!$E${rpz_min_r}:$E${rpz_max_r})"),
+        ("Инфаркт / ИБС", f"=MAX(БД_РФ_Справочник!$J${im_min_r}:$J${im_max_r})",
+                          f"=MEDIAN(БД_РФ_Справочник!$E${im_min_r}:$E${im_max_r})"),
+    ]):
+        r = 30 + i
+        c1 = ws_pre.cell(r, 11, dis); c1.font = f_bold; c1.border = b_all; c1.alignment = al_l
+        c2 = ws_pre.cell(r, 12, f_max); c2.font = f_bold; c2.fill = fl_sub; c2.border = b_all
+        c2.alignment = al_r; c2.number_format = "#,##0"
+        c3 = ws_pre.cell(r, 13, f_ru); c3.font = f_reg; c3.fill = fl_sub; c3.border = b_all
+        c3.alignment = al_r; c3.number_format = "0.0"
+
+    ws_pre.cell(37, 1, "Е. Маппинг когорт радара → База SAM из БД РФ").font = f_sec
+    for c, h in enumerate(["Когорта в радаре", "База SAM (пац./год)", "Источник"], 1):
+        cell = ws_pre.cell(38, c, h)
+        cell.font = f_hdr; cell.fill = fl_slate; cell.alignment = al_c; cell.border = b_all
+    for i, (coh_name, rf_r) in enumerate(COHORT_TO_RF_ROW.items()):
+        r = 39 + i
+        ws_pre.row_dimensions[r].height = 19
+        c1 = ws_pre.cell(r, 1, coh_name); c1.font = f_reg; c1.border = b_all; c1.alignment = al_l
+        c2 = ws_pre.cell(r, 2, f"=БД_РФ_Справочник!$C${rf_r}")
+        c2.font = f_bold; c2.fill = fl_sub; c2.border = b_all
+        c2.alignment = al_r; c2.number_format = "#,##0"
+        c3 = ws_pre.cell(r, 3, f"=БД_РФ_Справочник!$B${rf_r}")
+        c3.font = f_note; c3.border = b_all; c3.alignment = al_l
+        ws_pre.merge_cells(start_row=r, start_column=3, end_row=r, end_column=6)
+
+    coh_end_r = 39 + len(COHORT_TO_RF_ROW) - 1
+
+    ws_pre.cell(50, 1, "Ж. Архетипы экономики (в ценах 2026; CAPEX, ModalityCoef и Коэф. рынка РФ)").font = f_sec
+    arch_hdrs = [
+        "Код архетипа", "Описание", "Трек 2", "Доп. срок (лет)", "Профиль пика",
+        "Доля SAM", "Пик SOM", "Курс", "Цена 2026 (₽)",
+        "Upfront", "Milestones", "R&D / КИ", "Оборудование (2026)", "Чистые пом./СМР (2026)",
+        "Сырьё/АФС %", "Произв./уп. %", "Роялти %", "SG&A %",
+        "Коэф. модальности", "Коэф. рынка РФ",
+    ]
+    for c, h in enumerate(arch_hdrs, 1):
+        cell = ws_pre.cell(51, c, h)
+        cell.font = f_hdr; cell.fill = fl_slate; cell.alignment = al_c; cell.border = b_all
+    ws_pre.row_dimensions[51].height = 28
+
+    arch_fmts = ["@", "@", "0", "0", "@", "0%", "0%", "0", "#,##0",
+                 "#,##0", "#,##0", "#,##0", "#,##0", "#,##0",
+                 "0%", "0%", "0%", "0%", "0%", "0%"]
+    for i, (code, vals) in enumerate(ARCHETYPES.items()):
+        r = 52 + i
+        ws_pre.row_dimensions[r].height = 20
+        full_row = [code] + list(vals)
+        for c, (v, nf) in enumerate(zip(full_row, arch_fmts), 1):
+            cell = ws_pre.cell(r, c, v); cell.border = b_all; cell.number_format = nf
+            if c <= 2:
+                cell.font = f_bold if c == 1 else f_reg; cell.alignment = al_l
+            elif c == 5:
+                cell.font = f_inp; cell.fill = fl_inp; cell.alignment = al_c
+            else:
+                cell.font = f_inp; cell.fill = fl_inp; cell.alignment = al_r
+
+    for i, w in enumerate([32, 34, 15, 13, 14, 10, 10, 9, 14, 11, 11, 11, 15, 16, 12, 12, 10, 10, 12, 13], 1):
+        ws_pre.column_dimensions[get_column_letter(i)].width = w
+    ws_pre.freeze_panes = "C6"
+
+    P = "Пресеты_и_Допущения"
+    banner(ws_reg, 31, f"РЕЕСТР КАНДИДАТОВ (N = {n_cand}, 2026–2040, ОТСОРТИРОВАНО ПО ПРИОРИТЕТУ)",
+           "Синие ячейки (C, F, G, K, AE) — индивидуальные override. Поддерживает РПЖ, Инфаркт/ИБС и обе нозологии.")
+
+    reg_hdrs = [
+        "Молекула", "Болезнь", "Когорта_расч", "Фаза", "Fit", "Архетип", "Профиль_пика",
+        "Срок до запуска", "Год запуска", "Год пика", "Патент до", "Трек_модели",
+        "База SAM", "Доля SAM", "Пик SOM", "Курс", "Цена 2026 без НДС (₽)",
+        "Upfront", "Milestones", "R&D / КИ", "Оборудование (2026)", "Чистые пом./СМР (2026)",
+        "Инвест. (цены 2026)",
+        "Сырьё/АФС %", "Произв.+SG&A %", "Роялти %",
+        "PoS_итог", "Сверка ЖНВЛП", "QA_Статус", "Коэф. модальности", "Коэф. сигнала",
+    ]
+    ws_reg.row_dimensions[4].height = 30
+    for c, h in enumerate(reg_hdrs, 1):
+        cell = ws_reg.cell(4, c, h)
+        cell.font = f_hdr; cell.fill = fl_slate; cell.alignment = al_c; cell.border = b_all
+
+    for idx, row in cand_df.iterrows():
+        r = 5 + idx
+        ws_reg.row_dimensions[r].height = 21
+        is_stopped = int(row.get("Остановлено", 0)) == 1
+        pos_formula = (
+            "0"
+            if is_stopped
+            else f"=INDEX({P}!$B$30:$B$35, MATCH(D{r}, {P}!$A$30:$A$35, 0))"
+                 f"*INDEX({P}!$F$30:$F$35, MATCH(E{r}, {P}!$E$30:$E$35, 0))"
+                 f"*INDEX({P}!$S$52:$S$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))"
+        )
+        vals = [
+            row["Молекула"],
+            row["Болезнь"],
+            row["Когорта_расч"],
+            row["Фаза"],
+            int(row["Fit"]),
+            row["Архетип"],
+            row["Профиль_пика"],
+            f"=INDEX({P}!$C$30:$C$35, MATCH(D{r}, {P}!$A$30:$A$35, 0))"
+            f"+INDEX({P}!$D$52:$D$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))",
+            f"=2026+H{r}",
+            f"=I{r}+INDEX({P}!$C$23:$C$26, MATCH(G{r}, {P}!$A$23:$A$26, 0))-1",
+            int(row["Патент_до"]),
+            f"=INDEX({P}!$B$52:$B$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))",
+            f"=INDEX({P}!$B$39:$B${coh_end_r}, MATCH(C{r}, {P}!$A$39:$A${coh_end_r}, 0))",
+            f"=INDEX({P}!$F$52:$F$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))",
+            f"=INDEX({P}!$G$52:$G$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))",
+            f"=INDEX({P}!$H$52:$H$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))",
+            f"=INDEX({P}!$I$52:$I$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))",
+            f"=INDEX({P}!$J$52:$J$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))",
+            f"=INDEX({P}!$K$52:$K$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))",
+            f"=INDEX({P}!$L$52:$L$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))",
+            f"=INDEX({P}!$M$52:$M$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))",
+            f"=INDEX({P}!$N$52:$N$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))",
+            f"=SUM(R{r}:V{r})",
+            f"=INDEX({P}!$O$52:$O$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))",
+            f"=INDEX({P}!$P$52:$P$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))"
+            f"+INDEX({P}!$R$52:$R$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))",
+            f"=INDEX({P}!$Q$52:$Q$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))",
+            pos_formula,
+            f'=IF(INDEX({P}!$C$52:$C$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))=1, "БМКП (вне ЖНВЛП)", '
+            f'IF(Q{r}<=IFERROR(INDEX({P}!$L$30:$L$31, MATCH(B{r}, {P}!$K$30:$K$31, 0)), 200000), "ОК (≤ ЖНВЛП)", "ВЫШЕ ЖНВЛП"))',
+            row["QA_Статус"],
+            f"=INDEX({P}!$S$52:$S$57, MATCH(F{r}, {P}!$A$52:$A$57, 0))",
+            float(row["Коэф_доказательности"]),
+        ]
+        fmts = [
+            "@", "@", "@", "@", "0", "@", "@",
+            '0" г."', "0", "0", "0", "@",
+            "#,##0", "0%", "0%", "0", "#,##0",
+            "#,##0", "#,##0", "#,##0", "#,##0", "#,##0", "#,##0",
+            "0%", "0%", "0%", "0.0%", "@", "@", "0%", "0.0%",
+        ]
+        for c, (v, nf) in enumerate(zip(vals, fmts), 1):
+            cell = ws_reg.cell(r, c, v); cell.border = b_all; cell.number_format = nf
+            if c in (3, 6, 7, 11, 31):
+                cell.font = f_inp; cell.fill = fl_inp
+                cell.alignment = al_c if c in (6, 7, 11) else (al_r if c == 31 else al_l)
+            elif c in (1, 2, 4, 8, 9, 10, 12, 28, 29):
+                cell.font = f_bold if c in (1, 9, 10) else f_reg
+                if idx % 2 == 1: cell.fill = fl_zeb
+                cell.alignment = al_c if c in (4, 8, 9, 10) else al_l
+                if c == 29 and v != "ОК": cell.fill = fl_amb
+            else:
+                cell.font = f_bold if c in (23, 27, 30) else f_reg
+                if c in (23, 27, 30): cell.fill = fl_sub
+                elif idx % 2 == 1: cell.fill = fl_zeb
+                cell.alignment = al_r if c != 5 else al_c
+
+    reg_widths = [21, 14, 26, 13, 6, 10, 12, 11, 10, 10, 10, 22, 11, 9, 9, 7, 14,
+                  9, 10, 9, 13, 14, 13, 10, 11, 9, 10, 16, 28, 12, 12]
+    for i, w in enumerate(reg_widths, 1):
+        ws_reg.column_dimensions[get_column_letter(i)].width = w
+    ws_reg.freeze_panes = "B5"
+
+    R = "Реестр_кандидатов"
+    banner(ws_pnl, 19, f"ДЕТАЛЬНЫЙ P&L И STAGE-GATE ДЕНЕЖНЫЙ ПОТОК (2026–2040, N = {n_cand}, МЛН ₽)",
+           "Блоки кандидатов расположены в порядке убывания приоритета. Учтены TTM, пик, инфляции, LOE, налоги, NWC и Stage-Gate rNPV.")
+
+    yr_cols = [get_column_letter(2 + t) for t in range(HORIZON_YEARS)]
+    pnl_hdrs = (["Статья P&L / Cash Flow (млн ₽)"]
+                + [str(y) for y in YEARS_LIST]
+                + ["Итого (15 лет)", "Метрики / PV", "Комментарий"])
+    block_starts = []
+
+    for idx, row in cand_df.iterrows():
+        sr = 4 + idx * 25
+        block_starts.append(sr)
+        rr_reg = 5 + idx
+        is_t2_expr = f"(INDEX({P}!$C$52:$C$57, MATCH({R}!$F${rr_reg}, {P}!$A$52:$A$57, 0))=1)"
+
+        ws_pnl.merge_cells(start_row=sr, start_column=1, end_row=sr, end_column=19)
+        ct = ws_pnl.cell(sr, 1,
+                         f"#{idx+1}. {row['Молекула']} — {row['Трек_модели']} "
+                         f"({row['Болезнь']} / {row['Фаза']} / Fit {row['Fit']} / Пик: {row['Профиль_пика']})")
+        ct.font = f_sec; ct.fill = fl_sub
+        ct.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws_pnl.row_dimensions[sr].height = 22
+
+        ws_pnl.row_dimensions[sr + 1].height = 21
+        for c, h in enumerate(pnl_hdrs, 1):
+            cell = ws_pnl.cell(sr + 1, c, h)
+            cell.font = f_hdr; cell.fill = fl_slate; cell.alignment = al_c; cell.border = b_all
+
+        r_rev_b = sr + 2
+        r_rev = sr + 3
+        r_raw = sr + 4
+        r_opex_o = sr + 5
+        r_ebitda = sr + 6
+        r_eq_inv = sr + 7
+        r_cl_inv = sr + 8
+        r_da = sr + 9
+        r_rdt = sr + 10
+        r_ebit = sr + 11
+        r_loss = sr + 12
+        r_tax = sr + 13
+        r_nwc = sr + 14
+        r_dnwc = sr + 15
+        r_pre = sr + 16
+        r_post = sr + 17
+        r_fcf = sr + 18
+        r_cum = sr + 19
+        r_gloss = sr + 20
+        r_gtax = sr + 21
+        r_gfcf = sr + 22
+        r_gcum = sr + 23
+
+        lbls = [
+            (r_rev_b, "База выручки (в ценах 2026 г., до LOE)", False),
+            (r_rev, "Выручка номинальная (с инфл. цены и LOE)", True),
+            (r_raw, "Сырьё и субстанция АФС (инфл. 7,5%)", False),
+            (r_opex_o, "Производство, SG&A (инфл. 6,0%) и роялти", False),
+            (r_ebitda, "EBITDA", True),
+            (r_eq_inv, "CAPEX: Оборудование (с инфл. 8,0%)", False),
+            (r_cl_inv, "CAPEX: Чистые помещения / СМР (инфл. 8,0%)", False),
+            (r_da, "Амортизация CAPEX и лицензии (D&A, 7 лет)", False),
+            (r_rdt, "Расход R&D / КИ (равномерно до запуска)", False),
+            (r_ebit, "EBIT (до переноса убытков)", False),
+            (r_loss, "Накопленный налог. убыток (рынок)", False),
+            (r_tax, "Налог на прибыль 25% (ст. 283 НК РФ)", False),
+            (r_nwc, "Оборотный капитал (NWC 15%)", False),
+            (r_dnwc, "Изменение NWC (ΔNWC)", False),
+            (r_pre, "Инвестиции Pre-Gate (Upfront + R&D, 100%)", False),
+            (r_post, "Инвестиции Post-Gate (Milestones + CAPEX)", False),
+            (r_fcf, "Свободный денежный поток (FCF, рынок)", True),
+            (r_cum, "Накопленный FCF (рынок)", False),
+            (r_gloss, "Накопленный налог. убыток (господдержка)", False),
+            (r_gtax, "Налог на прибыль (господдержка)", False),
+            (r_gfcf, "FCF с господдержкой (ФРП 7% / субсидии)", True),
+            (r_gcum, "Накопленный FCF (господдержка)", False),
+        ]
+        for r_cur, text, is_b in lbls:
+            ws_pnl.row_dimensions[r_cur].height = 18
+            c1 = ws_pnl.cell(r_cur, 1, text)
+            c1.font = f_bold if is_b else f_reg
+            c1.alignment = al_l; c1.border = b_all
+            if is_b: c1.fill = fl_sub
+
+        mkt_rf_coef = (
+            f'IF({R}!$C${rr_reg}="Острый ИМ (AMI)", 1, '
+            f'INDEX({P}!$T$52:$T$57, MATCH({R}!$F${rr_reg}, {P}!$A$52:$A$57, 0)))'
+        )
+
+        for t, col in enumerate(yr_cols):
+            yr = YEARS_LIST[t]
+            pcol = yr_cols[t - 1] if t > 0 else None
+
+            sc_idx = (f"INDEX({P}!$D$23:$P$26, MATCH({R}!$G${rr_reg}, {P}!$A$23:$A$26, 0), "
+                      f"MIN(13, {yr}-{R}!$I${rr_reg}+1))")
+            ws_pnl[f"{col}{r_rev_b}"] = (
+                f"=IF({yr}<{R}!$I${rr_reg}, 0, "
+                f"(ROUND({R}!$M${rr_reg}*{R}!$N${rr_reg},0)*{R}!$O${rr_reg}*{R}!$AE${rr_reg}"
+                f"*{R}!$P${rr_reg}*{R}!$Q${rr_reg}*{mkt_rf_coef}/1000000)*{sc_idx})"
+            )
+
+            vol_loe = f"IF({yr}>{R}!$K${rr_reg}, 1+{P}!$B$19, 1)"
+            prc_loe = f"IF({yr}>{R}!$K${rr_reg}, 1+{P}!$B$18, 1)"
+            g_prc = f"IF({is_t2_expr}, {P}!$B$14, {P}!$B$13)"
+
+            ws_pnl[f"{col}{r_rev}"] = f"={col}{r_rev_b}*((1+{g_prc})^{t})*({vol_loe})*({prc_loe})"
+            ws_pnl[f"{col}{r_raw}"] = f"=-{col}{r_rev_b}*({vol_loe})*{R}!$X${rr_reg}*((1+{P}!$B$15)^{t})"
+            ws_pnl[f"{col}{r_opex_o}"] = (f"=-{col}{r_rev_b}*({vol_loe})*{R}!$Y${rr_reg}*((1+{P}!$B$16)^{t})"
+                                          f" - {col}{r_rev}*{R}!$Z${rr_reg}")
+            ws_pnl[f"{col}{r_ebitda}"] = f"={col}{r_rev}+{col}{r_raw}+{col}{r_opex_o}"
+
+            ws_pnl[f"{col}{r_eq_inv}"] = (
+                f"=-IF({R}!$I${rr_reg}<=2027, IF({yr}=2026, {R}!$U${rr_reg}, 0), "
+                f"IF({yr}={R}!$I${rr_reg}-2, 0.3*{R}!$U${rr_reg}, "
+                f"IF({yr}={R}!$I${rr_reg}-1, 0.7*{R}!$U${rr_reg}, 0))*((1+{P}!$B$17)^{t}))"
+            )
+            ws_pnl[f"{col}{r_cl_inv}"] = (
+                f"=-IF({R}!$I${rr_reg}<=2027, IF({yr}=2026, {R}!$V${rr_reg}, 0), "
+                f"IF({yr}={R}!$I${rr_reg}-2, 0.3*{R}!$V${rr_reg}, "
+                f"IF({yr}={R}!$I${rr_reg}-1, 0.7*{R}!$V${rr_reg}, 0))*((1+{P}!$B$17)^{t}))"
+            )
+
+            cap_base = (f"({R}!$R${rr_reg}+{R}!$S${rr_reg}"
+                        f"-SUM($B${r_eq_inv}:$P${r_eq_inv})"
+                        f"-SUM($B${r_cl_inv}:$P${r_cl_inv}))")
+            ws_pnl[f"{col}{r_da}"] = f"=-IF(AND({yr}>={R}!$I${rr_reg}, {yr}<{R}!$I${rr_reg}+7), {cap_base}/7, 0)"
+            ws_pnl[f"{col}{r_rdt}"] = f"=-IF({yr}<{R}!$I${rr_reg}, {R}!$T${rr_reg}/{R}!$H${rr_reg}, 0)"
+            ws_pnl[f"{col}{r_ebit}"] = f"={col}{r_ebitda}+{col}{r_da}+{col}{r_rdt}"
+
+            if t == 0:
+                ws_pnl[f"{col}{r_loss}"] = f"=MAX(0,-{col}{r_ebit})"
+                ws_pnl[f"{col}{r_tax}"] = f"=-MAX(0,{col}{r_ebit})*{P}!$B$7"
+            else:
+                ws_pnl[f"{col}{r_loss}"] = (f"=IF({col}{r_ebit}<0,{pcol}{r_loss}-{col}{r_ebit},"
+                                            f"{pcol}{r_loss}-MIN({pcol}{r_loss},{col}{r_ebit}*{P}!$B$12))")
+                ws_pnl[f"{col}{r_tax}"] = (f"=IF({col}{r_ebit}<=0,0,"
+                                           f"-({col}{r_ebit}-MIN({pcol}{r_loss},{col}{r_ebit}*{P}!$B$12))*{P}!$B$7)")
+
+            ws_pnl[f"{col}{r_nwc}"] = f"={col}{r_rev}*{P}!$B$11"
+            ws_pnl[f"{col}{r_dnwc}"] = f"=-{col}{r_nwc}" if t == 0 else f"=-({col}{r_nwc}-{pcol}{r_nwc})"
+
+            upf_t = f"IF({yr}=2026, {R}!$R${rr_reg}, 0)"
+            ws_pnl[f"{col}{r_pre}"] = f"=-({upf_t} + IF({yr}<{R}!$I${rr_reg}, {R}!$T${rr_reg}/{R}!$H${rr_reg}, 0))"
+            ws_pnl[f"{col}{r_post}"] = f"=-IF({yr}={R}!$I${rr_reg}-1, {R}!$S${rr_reg}, 0) + {col}{r_eq_inv} + {col}{r_cl_inv}"
+
+            ws_pnl[f"{col}{r_fcf}"] = f"={col}{r_ebitda}+{col}{r_tax}+{col}{r_dnwc}+{col}{r_pre}+{col}{r_post}"
+            ws_pnl[f"{col}{r_cum}"] = f"={col}{r_fcf}" if t == 0 else f"={pcol}{r_cum}+{col}{r_fcf}"
+
+            cap_base_g = (f"({R}!$R${rr_reg}+{R}!$S${rr_reg}"
+                          f"-SUM($B${r_eq_inv}:$P${r_eq_inv})"
+                          f"-SUM($B${r_cl_inv}:$P${r_cl_inv})*(1-{P}!$B$10))")
+            da_g = f"(-IF(AND({yr}>={R}!$I${rr_reg}, {yr}<{R}!$I${rr_reg}+7), {cap_base_g}/7, 0))"
+            rdt_g = f"(-IF({yr}<{R}!$I${rr_reg}, ({R}!$T${rr_reg}/{R}!$H${rr_reg})*(1-{P}!$B$9), 0))"
+            ebit_g = f"IF({is_t2_expr}, {col}{r_ebitda}+{da_g}+{rdt_g}, {col}{r_ebit})"
+
+            pre_g = (f"IF({is_t2_expr}, -({upf_t} + IF({yr}<{R}!$I${rr_reg}, "
+                     f"({R}!$T${rr_reg}/{R}!$H${rr_reg})*(1-{P}!$B$9), 0)), {col}{r_pre})")
+            post_g = (f"IF({is_t2_expr}, -IF({yr}={R}!$I${rr_reg}-1, {R}!$S${rr_reg}, 0)"
+                      f" + {col}{r_eq_inv} + {col}{r_cl_inv}*(1-{P}!$B$10), {col}{r_post})")
+
+            if t == 0:
+                ws_pnl[f"{col}{r_gloss}"] = f"=MAX(0,-({ebit_g}))"
+                ws_pnl[f"{col}{r_gtax}"] = f"=-MAX(0,{ebit_g})*{P}!$B$7"
+            else:
+                ws_pnl[f"{col}{r_gloss}"] = (f"=IF(({ebit_g})<0,{pcol}{r_gloss}-({ebit_g}),"
+                                             f"{pcol}{r_gloss}-MIN({pcol}{r_gloss},({ebit_g})*{P}!$B$12))")
+                ws_pnl[f"{col}{r_gtax}"] = (f"=IF(({ebit_g})<=0,0,"
+                                            f"-(({ebit_g})-MIN({pcol}{r_gloss},({ebit_g})*{P}!$B$12))*{P}!$B$7)")
+
+            ws_pnl[f"{col}{r_gfcf}"] = f"={col}{r_ebitda}+{col}{r_gtax}+{col}{r_dnwc}+({pre_g})+({post_g})"
+            ws_pnl[f"{col}{r_gcum}"] = f"={col}{r_gfcf}" if t == 0 else f"={pcol}{r_gcum}+{col}{r_gfcf}"
+
+        for r_cur, _, _ in lbls:
+            if r_cur in (r_loss, r_gloss, r_cum, r_gcum):
+                ws_pnl[f"Q{r_cur}"] = f"=P{r_cur}"
+            elif r_cur == r_nwc:
+                ws_pnl[f"Q{r_cur}"] = f"=MAX(B{r_cur}:P{r_cur})"
+            else:
+                ws_pnl[f"Q{r_cur}"] = f"=SUM(B{r_cur}:P{r_cur})"
+
+        pb_m_parts = [f'IF(P{r_cum}<0, ">14 л."']
+        pb_g_parts = [f'IF(P{r_gcum}<0, ">14 л."']
+        for t in range(1, HORIZON_YEARS):
+            c_cur, c_prv = yr_cols[t], yr_cols[t - 1]
+            if t == HORIZON_YEARS - 1:
+                pb_m_parts.append(f'{t}-{c_prv}{r_cum}/{c_cur}{r_fcf}')
+                pb_g_parts.append(f'{t}-{c_prv}{r_gcum}/{c_cur}{r_gfcf}')
+            else:
+                pb_m_parts.append(f'IF({c_cur}{r_cum}>=0, {t}-{c_prv}{r_cum}/{c_cur}{r_fcf}')
+                pb_g_parts.append(f'IF({c_cur}{r_gcum}>=0, {t}-{c_prv}{r_gcum}/{c_cur}{r_gfcf}')
+        pb_m = "=" + ", ".join(pb_m_parts) + ")" * (HORIZON_YEARS - 1)
+        pb_g = "=" + ", ".join(pb_g_parts) + ")" * (HORIZON_YEARS - 1)
+
+        metrics = [
+            (r_ebitda, f'=IFERROR(Q{r_ebitda}/Q{r_rev}, 0)', "0.0%", "Средняя маржа EBITDA"),
+            (r_eq_inv, f"=-Q{r_eq_inv}", "#,##0.0", "CAPEX оборудование (с инфл.)"),
+            (r_cl_inv, f"=-Q{r_cl_inv}", "#,##0.0", "CAPEX чистые пом./СМР"),
+            (r_da, f"=-(Q{r_da}+Q{r_rdt})*{P}!$B$7", "#,##0.0", "Нал. щит (D&A+R&D, оценка)"),
+            (r_loss, f'=IFERROR(IRR(B{r_fcf}:P{r_fcf}),"n/a")', "0.0%", "IRR (рынок 18%)"),
+            (r_tax, f'=IFERROR(IRR(B{r_gfcf}:P{r_gfcf}),"n/a")', "0.0%", "IRR (господдержка 7%)"),
+            (r_nwc, pb_m, '0.0" г."', "Окупаемость от 2026 (рынок)"),
+            (r_dnwc, pb_g, '0.0" г."', "Окупаемость от 2026 (гос.)"),
+            (r_pre, f"=B{r_pre}+NPV({P}!$B$6,C{r_pre}:P{r_pre})", "#,##0.0", "PV Pre-Gate инвест. (18%)"),
+            (r_post, f"=B{r_post}+NPV({P}!$B$6,C{r_post}:P{r_post})", "#,##0.0", "PV Post-Gate инвест. (18%)"),
+            (r_fcf, f"=B{r_fcf}+NPV({P}!$B$6,C{r_fcf}:P{r_fcf})", "#,##0.0", "NPV проекта (рынок 18%)"),
+            (r_cum, f"=R{r_pre}+{R}!$AA${rr_reg}*(R{r_fcf}-R{r_pre})", "#,##0.0", "Stage-Gate rNPV (рынок 18%)"),
+            (r_gloss,
+             f"=IF({is_t2_expr}, "
+             f"-({R}!$R${rr_reg}+{R}!$T${rr_reg}/{R}!$H${rr_reg}*(1-{P}!$B$9)) + NPV({P}!$B$8,C{r_pre}:P{r_pre})*(1-{P}!$B$9), "
+             f"B{r_pre}+NPV({P}!$B$8,C{r_pre}:P{r_pre}))",
+             "#,##0.0", "PV Pre-Gate инвест. (7%)"),
+            (r_gfcf, f"=B{r_gfcf}+NPV({P}!$B$8,C{r_gfcf}:P{r_gfcf})", "#,##0.0", "NPV с господдержкой (7%)"),
+            (r_gcum, f"=R{r_gloss}+{R}!$AA${rr_reg}*(R{r_gfcf}-R{r_gloss})", "#,##0.0", "Stage-Gate rNPV (господд. 7%)"),
+        ]
+        for r_cur, form, nf, comm in metrics:
+            cl = ws_pnl.cell(r_cur, 18, form); cl.number_format = nf; cl.alignment = al_r; cl.border = b_all
+            cl.font = f_bold if r_cur in (r_fcf, r_cum, r_gfcf, r_gcum) else f_reg
+            cm = ws_pnl.cell(r_cur, 19, comm); cm.font = f_note; cm.alignment = al_l; cm.border = b_all
+
+        for r_cur, _, is_b in lbls:
+            for c in range(2, 18):
+                cell = ws_pnl.cell(r_cur, c); cell.border = b_all; cell.alignment = al_r; cell.number_format = "#,##0.0"
+                cell.font = f_bold if (is_b or c == 17) else f_reg
+                if is_b: cell.fill = fl_sub
+            ws_pnl.cell(r_cur, 18).border = b_all; ws_pnl.cell(r_cur, 19).border = b_all
+
+    pnl_widths = [38] + [10] * HORIZON_YEARS + [14, 15, 31]
+    for i, w in enumerate(pnl_widths, 1):
+        ws_pnl.column_dimensions[get_column_letter(i)].width = w
+    ws_pnl.freeze_panes = "B6"
+
+    PNL = "'P&L_и_Денежный_поток'"
+    first_r, last_r = 9, 8 + n_cand
+    top1_r = last_r + 1
+    avg_r = last_r + 2
+
+    curr_label = os.path.basename(str(radar_path))
+    prev_label = os.path.basename(str(prev_radar_path)) if prev_radar_path else "не выбран"
+    banner(ws_dash, 20, f"ИЗВАРИНО ФАРМА — ПОЛНАЯ ДИНАМИЧЕСКАЯ ФИНМОДЕЛЬ (2026–2040, N = {n_cand})",
+           f"Текущий срез: {curr_label} | Предыдущий срез: {prev_label}. Суммы в млн ₽ без НДС.")
+
+    kpis = [
+        (1, 2, "Кандидатов в текущем срезе", f"=COUNTA(B{first_r}:B{last_r})", "0"),
+        (4, 5, "Макс. NPV (господд. 7%)", f"=MAX(M{first_r}:M{last_r})", '#,##0.0" млн ₽"'),
+        (7, 8, "Макс. rNPV (Stage-Gate, 7%)", f"=MAX(N{first_r}:N{last_r})", '#,##0.0" млн ₽"'),
+        (10, 11, "Проектов с rNPV > 0 (7%)", f'=COUNTIF(N{first_r}:N{last_r},">0")', "0"),
+        (13, 15, "Новых / измен. в срезе", f'=COUNTIF(T{first_r}:T{last_r},"<>Базовый срез")', "0"),
+        (17, 20, "Требуют проверки QA", f'=COUNTIF(R{first_r}:R{last_r},"<>ОК")', "0"),
+    ]
+    ws_dash.row_dimensions[4].height = 20
+    ws_dash.row_dimensions[5].height = 28
+    for cs, ce, lbl, form, nf in kpis:
+        ws_dash.merge_cells(start_row=4, start_column=cs, end_row=4, end_column=ce)
+        ws_dash.merge_cells(start_row=5, start_column=cs, end_row=5, end_column=ce)
+        h = ws_dash.cell(4, cs, lbl); h.font = f_hdr_d; h.fill = fl_sub; h.alignment = al_c; h.border = b_all
+        v = ws_dash.cell(5, cs, form); v.font = Font(name="Calibri", size=13, bold=True, color=NAVY)
+        v.fill = fl_zeb; v.alignment = al_c; v.number_format = nf; v.border = b_all
+
+    ws_dash.cell(7, 1, "Сводный рейтинг и экономика кандидатов (по убыванию приоритета, млн ₽ без НДС)").font = f_sec
+    d_hdrs = [
+        "№", "Молекула", "Трек", "Фаза", "Запуск / Пик", "Патент до", "Fit", "PoS_итог",
+        "Выручка 15л", "CAPEX с инфл.", "NPV рынок 18%", "rNPV рынок", "NPV господд. 7%",
+        "rNPV господд.", "IRR рынок", "Окуп. (гос.)", "Рейтинг (0–100)", "QA_Статус",
+        "Сдвиг ранга", "Событие среза (Было → Стало)",
+    ]
+    ws_dash.row_dimensions[8].height = 28
+    for c, h in enumerate(d_hdrs, 1):
+        cell = ws_dash.cell(8, c, h)
+        cell.font = f_hdr; cell.fill = fl_slate; cell.alignment = al_c; cell.border = b_all
+
+    for idx, row in cand_df.iterrows():
+        r = first_r + idx
+        rr_reg = 5 + idx
+        sr = block_starts[idx]
+        ws_dash.row_dimensions[r].height = 22
+
+        econ_norm = (f"IF(MAX($N${first_r}:$N${last_r})=MIN($N${first_r}:$N${last_r}), 50, "
+                     f"(N{r}-MIN($N${first_r}:$N${last_r}))/(MAX($N${first_r}:$N${last_r})-MIN($N${first_r}:$N${last_r}))*100)")
+        fit_norm = f"(G{r}/5*100)"
+        mkt_norm = f'IF({R}!AB{rr_reg}="ОК (≤ ЖНВЛП)", 100, IF({R}!AB{rr_reg}="БМКП (вне ЖНВЛП)", 70, 30))'
+        score_f = f"={P}!$I$30*({econ_norm})+{P}!$I$31*{fit_norm}+{P}!$I$32*{mkt_norm}"
+
+        vals = [
+            idx + 1,
+            f"={R}!A{rr_reg}",
+            f"={R}!L{rr_reg}",
+            f"={R}!D{rr_reg}",
+            f'={R}!I{rr_reg}&" / "&{R}!J{rr_reg}',
+            f"={R}!K{rr_reg}",
+            f"={R}!E{rr_reg}",
+            f"={R}!AA{rr_reg}",
+            f"={PNL}!Q{sr+3}",
+            f"=-({PNL}!Q{sr+7}+{PNL}!Q{sr+8})",
+            f"={PNL}!R{sr+18}",
+            f"={PNL}!R{sr+19}",
+            f"={PNL}!R{sr+22}",
+            f"={PNL}!R{sr+23}",
+            f"={PNL}!R{sr+12}",
+            f"={PNL}!R{sr+15}",
+            score_f,
+            f"={R}!AC{rr_reg}",
+            row["Сдвиг_ранга"],
+            row["Событие_среза"],
+        ]
+        fmts = ["0", "@", "@", "@", "@", "0", "0", "0.0%", "#,##0.0", "#,##0.0", "#,##0.0",
+                "#,##0.0", "#,##0.0", "#,##0.0", "0.0%", '0.0" г."', "0.0", "@", "@", "@"]
+        for c, (v, nf) in enumerate(zip(vals, fmts), 1):
+            cell = ws_dash.cell(r, c, v); cell.border = b_all; cell.number_format = nf
+            cell.font = f_bold if c in (1, 2, 13, 14, 17, 19) else f_reg
+            if idx % 2 == 1: cell.fill = fl_zeb
+            if c == 19 and str(v) == "NEW":
+                cell.fill = fl_grn
+            elif c == 20 and "остановлено" in str(v).lower():
+                cell.fill = fl_red
+            cell.alignment = al_l if c in (2, 3, 18, 20) else (al_c if c in (1, 4, 5, 6, 7, 16, 19) else al_r)
+
+    ws_dash.row_dimensions[top1_r].height = 23
+    top1_vals = [
+        "ТОП-1", f"=B{first_r}", f"=C{first_r}", f"=D{first_r}", f"=E{first_r}", f"=F{first_r}",
+        f"=G{first_r}", f"=H{first_r}", f"=I{first_r}", f"=J{first_r}", f"=K{first_r}", f"=L{first_r}",
+        f"=M{first_r}", f"=N{first_r}", f"=O{first_r}", f"=P{first_r}", f"=Q{first_r}", "Лидер приоритета",
+        f"=S{first_r}", f"=T{first_r}",
+    ]
+    tfmts = ["@", "@", "@", "@", "@", "0", "0.0", "0.0%", "#,##0.0", "#,##0.0", "#,##0.0",
+             "#,##0.0", "#,##0.0", "#,##0.0", "0.0%", '0.0" г."', "0.0", "@", "@", "@"]
+    for c, (v, nf) in enumerate(zip(top1_vals, tfmts), 1):
+        cell = ws_dash.cell(top1_r, c, v)
+        cell.border = b_all; cell.fill = fl_grn; cell.font = f_bold; cell.number_format = nf
+        cell.alignment = al_l if c in (2, 3, 18, 20) else (al_c if c in (1, 4, 5, 6, 7, 16, 19) else al_r)
+
+    ws_dash.row_dimensions[avg_r].height = 24
+    avg_vals = [
+        "—", f"СРЕДНЕЕ ПО ВЫБОРКЕ ({n_cand} альт.)", "Не суммируется (общие когорты)", "—", "Индив.", "—",
+        f"=AVERAGE(G{first_r}:G{last_r})", f"=AVERAGE(H{first_r}:H{last_r})",
+        f"=AVERAGE(I{first_r}:I{last_r})", f"=AVERAGE(J{first_r}:J{last_r})",
+        f"=AVERAGE(K{first_r}:K{last_r})", f"=AVERAGE(L{first_r}:L{last_r})",
+        f"=AVERAGE(M{first_r}:M{last_r})", f"=AVERAGE(N{first_r}:N{last_r})",
+        "—", "—", f"=AVERAGE(Q{first_r}:Q{last_r})", "Без двойного счёта", "—", "—",
+    ]
+    afmts = ["@", "@", "@", "@", "@", "@", "0.0", "0.0%", "#,##0.0", "#,##0.0", "#,##0.0",
+             "#,##0.0", "#,##0.0", "#,##0.0", "@", "@", "0.0", "@", "@", "@"]
+    for c, (v, nf) in enumerate(zip(avg_vals, afmts), 1):
+        cell = ws_dash.cell(avg_r, c, v)
+        cell.border = b_tot; cell.fill = fl_sub; cell.font = f_bold; cell.number_format = nf
+        cell.alignment = al_l if c in (2, 3, 18, 20) else (al_c if c in (1, 4, 5, 6, 15, 16, 19) else al_r)
+
+    ws_dash.auto_filter.ref = f"A8:T{last_r}"
+    ws_dash.conditional_formatting.add(f"K{first_r}:N{last_r}",
+                                        CellIsRule(operator="greaterThan", formula=["0"], fill=fl_grn))
+    ws_dash.conditional_formatting.add(f"K{first_r}:N{last_r}",
+                                        CellIsRule(operator="lessThan", formula=["0"], fill=fl_red))
+
+    ch = BarChart()
+    ch.type = "col"; ch.grouping = "clustered"; ch.style = 10
+    ch.title = "NPV и Stage-Gate rNPV по приоритету кандидатов (господдержка 7%, 2026–2040), млн ₽"
+    ch.y_axis.title = "млн ₽"
+    ch.x_axis.title = "Кандидаты (отсортированы по рейтингу приоритета)"
+    ch.x_axis.delete = False
+    ch.y_axis.delete = False
+    ch.x_axis.tickLblPos = "low"
+    ch.add_data(Reference(ws_dash, min_col=13, min_row=8, max_row=last_r), titles_from_data=True)
+    ch.add_data(Reference(ws_dash, min_col=14, min_row=8, max_row=last_r), titles_from_data=True)
+    ch.set_categories(Reference(ws_dash, min_col=2, min_row=first_r, max_row=last_r))
+    ch.width = 29; ch.height = 13
+    ch.series[0].graphicalProperties.solidFill = "2F5597"
+    ch.series[0].invertIfNegative = False
+    ch.series[1].graphicalProperties.solidFill = "70AD47"
+    ch.series[1].invertIfNegative = False
+    ws_dash.add_chart(ch, f"A{avg_r + 2}")
+
+    dash_widths = [6, 21, 24, 12, 13, 10, 6, 10, 14, 13, 14, 13, 15, 14, 11, 12, 14, 24, 11, 28]
+    for i, w in enumerate(dash_widths, 1):
+        ws_dash.column_dimensions[get_column_letter(i)].width = w
+    ws_dash.freeze_panes = "C9"
+
+    banner(ws_cmp, 14, "ДИНАМИКА СРЕЗОВ РАДАРА: СОБЫТИЯ И СДВИГ ПРИОРИТЕТА (БЫЛО → СТАЛО)",
+           f"Текущий срез: {curr_label} vs Предыдущий срез: {prev_label}.")
+
+    ws_cmp.cell(4, 1, "1. Сравнение кандидатов текущего выпуска с предыдущим срезом").font = f_sec
+    cmp_hdrs = [
+        "Тек. №", "Пред. №", "Сдвиг", "Молекула", "Болезнь", "Трек",
+        "Фаза (Было → Стало)", "Fit (Было → Стало)", "Выборка N (Было → Стало)",
+        "rNPV 7% Пред. (млн ₽)", "rNPV 7% Тек. (млн ₽)", "Δ rNPV 7%",
+        "Δ Рейтинг", "Событие, изменившее приоритет",
+    ]
+    ws_cmp.row_dimensions[5].height = 28
+    for c, h in enumerate(cmp_hdrs, 1):
+        cell = ws_cmp.cell(5, c, h)
+        cell.font = f_hdr; cell.fill = fl_slate; cell.alignment = al_c; cell.border = b_all
+
+    for idx, row in cand_df.iterrows():
+        r = 6 + idx
+        rr_d = first_r + idx
+        ws_cmp.row_dimensions[r].height = 21
+        ph_str = f"{row['Пред_Фаза']} → {row['Фаза']}" if row["Пред_Фаза"] not in ("—", row["Фаза"]) else str(row["Фаза"])
+        fit_str = f"{row['Пред_Fit']} → {row['Fit']}" if str(row["Пред_Fit"]) not in ("—", str(row["Fit"])) else str(row["Fit"])
+        n_str = f"{row['Пред_N']} → {row['Макс_N']}" if str(row["Пред_N"]) not in ("—", str(row["Макс_N"])) else str(row["Макс_N"])
+
+        c_vals = [
+            idx + 1,
+            row["Пред_ранг"],
+            row["Сдвиг_ранга"],
+            row["Молекула"],
+            row["Болезнь"],
+            row["Трек_модели"],
+            ph_str,
+            fit_str,
+            n_str,
+            row["Пред_rNPV_7"] if row["Пред_rNPV_7"] is not None else "—",
+            f"=Дашборд_Рейтинг!N{rr_d}",
+            f'=IF(ISNUMBER(J{r}), K{r}-J{r}, "NEW")',
+            f'=IF(ISNUMBER(J{r}), Дашборд_Рейтинг!Q{rr_d}-{row["Пред_рейтинг"] if row["Пред_рейтинг"] is not None else 0}, "NEW")',
+            row["Событие_среза"],
+        ]
+        c_fmts = ["0", "@", "@", "@", "@", "@", "@", "@", "@", "#,##0.0", "#,##0.0", "+#,##0.0;-#,##0.0;0.0", "+0.0;-0.0;0.0", "@"]
+        for c, (v, nf) in enumerate(zip(c_vals, c_fmts), 1):
+            cell = ws_cmp.cell(r, c, v); cell.border = b_all; cell.number_format = nf
+            cell.font = f_bold if c in (1, 3, 4, 12, 13) else f_reg
+            if idx % 2 == 1: cell.fill = fl_zeb
+            if str(row["Сдвиг_ранга"]) == "NEW" and c in (2, 3, 14):
+                cell.fill = fl_grn
+            elif "остановлено" in str(row["Событие_среза"]).lower() and c == 14:
+                cell.fill = fl_red
+            cell.alignment = al_l if c in (4, 5, 6, 14) else (al_c if c in (1, 2, 3, 7, 8, 9) else al_r)
+
+    if not dropped_df.empty:
+        drop_start = 6 + n_cand + 2
+        ws_cmp.cell(drop_start - 1, 1, "2. Кандидаты из предыдущего среза, отсутствующие в текущем периоде").font = f_sec
+        d_cols = ["Пред. №", "Молекула", "Болезнь", "Трек", "Фаза", "Fit", "Выборка N", "rNPV 7% Пред.", "Рейтинг Пред.", "Статус"]
+        ws_cmp.row_dimensions[drop_start].height = 24
+        for c, h in enumerate(d_cols, 1):
+            cell = ws_cmp.cell(drop_start, c, h)
+            cell.font = f_hdr; cell.fill = fl_slate; cell.alignment = al_c; cell.border = b_all
+        for j, drow in dropped_df.iterrows():
+            rr = drop_start + 1 + j
+            ws_cmp.row_dimensions[rr].height = 20
+            dvals = [
+                drow["Пред_ранг"], drow["Молекула"], drow["Болезнь"], drow["Трек_модели"],
+                drow["Фаза"], drow["Fit"], drow["Макс_N"], drow["Пред_rNPV_7"], drow["Пред_рейтинг"], drow["Статус_выбытия"]
+            ]
+            dfmts = ["0", "@", "@", "@", "@", "0", "#,##0", "#,##0.0", "0.0", "@"]
+            for c, (v, nf) in enumerate(zip(dvals, dfmts), 1):
+                cell = ws_cmp.cell(rr, c, v); cell.border = b_all; cell.number_format = nf; cell.font = f_reg; cell.fill = fl_amb
+                cell.alignment = al_l if c in (2, 3, 4, 10) else (al_c if c in (1, 5, 6) else al_r)
+
+    cmp_widths = [8, 9, 9, 21, 14, 24, 18, 15, 16, 16, 16, 14, 12, 34]
+    for i, w in enumerate(cmp_widths, 1):
+        ws_cmp.column_dimensions[get_column_letter(i)].width = w
+    ws_cmp.freeze_panes = "E6"
+
+    exp_cols = [
+        "molecule", "disease", "cohort_calc", "phase", "fit_score", "archetype",
+        "peak_profile", "ttm_years", "launch_year", "peak_year", "patent_expiry",
+        "sam_base", "price_2026_no_vat", "capex_inflated_mln", "pos_effective",
+        "rev_15y_nom_mln", "npv_mkt_18_mln", "rnpv_mkt_18_mln",
+        "npv_gov_7_mln", "rnpv_gov_7_mln", "irr_mkt", "payback_gov_yr",
+        "integral_score_100", "jnvlp_check", "qa_status", "prev_rank", "rank_shift", "slice_event",
+    ]
+    for c, h in enumerate(exp_cols, 1):
+        cell = ws_exp.cell(1, c, h)
+        cell.font = f_hdr; cell.fill = fl_slate; cell.alignment = al_c; cell.border = b_all
+    for idx in range(n_cand):
+        r = 2 + idx
+        rr_reg = 5 + idx
+        rr_d = first_r + idx
+        row_refs = [
+            f"={R}!A{rr_reg}", f"={R}!B{rr_reg}", f"={R}!C{rr_reg}", f"={R}!D{rr_reg}",
+            f"={R}!E{rr_reg}", f"={R}!F{rr_reg}", f"={R}!G{rr_reg}", f"={R}!H{rr_reg}",
+            f"={R}!I{rr_reg}", f"={R}!J{rr_reg}", f"={R}!K{rr_reg}", f"={R}!M{rr_reg}",
+            f"={R}!Q{rr_reg}", f"=Дашборд_Рейтинг!J{rr_d}", f"={R}!AA{rr_reg}",
+            f"=Дашборд_Рейтинг!I{rr_d}", f"=Дашборд_Рейтинг!K{rr_d}", f"=Дашборд_Рейтинг!L{rr_d}",
+            f"=Дашборд_Рейтинг!M{rr_d}", f"=Дашборд_Рейтинг!N{rr_d}", f"=Дашборд_Рейтинг!O{rr_d}",
+            f"=Дашборд_Рейтинг!P{rr_d}", f"=Дашборд_Рейтинг!Q{rr_d}",
+            f"={R}!AB{rr_reg}", f"={R}!AC{rr_reg}",
+            f"=Динамика_срезов!B{6+idx}", f"=Дашборд_Рейтинг!S{rr_d}", f"=Дашборд_Рейтинг!T{rr_d}",
+        ]
+        for c, v in enumerate(row_refs, 1):
+            cell = ws_exp.cell(r, c, v); cell.font = f_reg; cell.border = b_all
+    for c in range(1, len(exp_cols) + 1):
+        ws_exp.column_dimensions[get_column_letter(c)].width = 18
+    ws_exp.freeze_panes = "B2"
+
+    wb.save(out_xlsx)
+    return cand_df, dropped_df
+
+
+def list_available_radar_files():
+    patterns = ["radar_slice_*.csv", "radar_v*.csv", "Radar_Output*.xlsx"]
+    found = []
+    seen = set()
+    for pat in patterns:
+        for p in sorted(glob.glob(pat)):
+            if p not in seen:
+                seen.add(p)
+                found.append(p)
+    return found
+
+
+def resolve_user_file_choice(raw_val, available_files, default_path=None):
+    val = str(raw_val or "").strip()
+    if not val:
+        return default_path
+    if val.isdigit():
+        idx = int(val) - 1
+        if 0 <= idx < len(available_files):
+            return available_files[idx]
+    return val
+
+
+def extract_period_tag(filepath: str) -> str:
+    """Извлекает период (например, 2026-09-01_2026-12-01) из имени файла среза."""
+    if not filepath:
+        return ""
+    base = os.path.splitext(os.path.basename(str(filepath)))[0]
+    m = re.search(r"(\d{4}-\d{2}-\d{2}[_-]\d{4}-\d{2}-\d{2})", base)
+    if m:
+        return m.group(1)
+    cleaned = re.sub(r"^(radar_slice_|radar_|Radar_Output_)", "", base, flags=re.I)
+    return cleaned or base
+
+
+def build_auto_output_filename(radar_file: str, prev_file: str | None, disease_choice: str) -> str:
+    curr_tag = extract_period_tag(radar_file)
+    dis_map = {
+        "1": "RPZ", "rpz": "RPZ", "рпж": "RPZ",
+        "2": "IM", "im": "IM", "им": "IM", "ибс": "IM",
+    }
+    dis_suffix = dis_map.get(str(disease_choice).strip().lower(), "ALL")
+    if prev_file:
+        prev_tag = extract_period_tag(prev_file)
+        return f"Izvarino_FM_Compare_{prev_tag}_vs_{curr_tag}_{dis_suffix}.xlsx"
+    return f"Izvarino_FM_{curr_tag}_{dis_suffix}.xlsx"
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Сборка полной финмодели (2026–2040, сравнение 2 срезов)")
+    parser.add_argument("--radar", default="", help="Файл ТЕКУЩЕГО среза радара")
+    parser.add_argument("--prev", default="", help="Файл ПРЕДЫДУЩЕГО среза радара (для сравнения Было/Стало)")
+    parser.add_argument("--rf", default="Izvarino_RF_Baseline_2026.xlsx", help="База данных РФ")
+    parser.add_argument("--out", default="", help="Выходной Excel-файл (если пусто — формируется автоматически)")
+    parser.add_argument("--min-fit", type=int, default=2)
+    parser.add_argument("--disease", default="", help="1 (РПЖ) | 2 (ИМ/ИБС) | 3 (обе)")
+    args = parser.parse_args()
+
+    avail = list_available_radar_files()
+    interactive_mode = not args.radar
+
+    if interactive_mode:
+        print("=== ФИНМОДЕЛЬ «ИЗВАРИНО ФАРМА» ===")
+        if avail:
+            print("Доступные файлы срезов радара в папке:")
+            for i, fname in enumerate(avail, 1):
+                print(f"  {i} — {fname}")
+            default_curr = avail[-1]
+            raw_curr = input(f"Выберите ТЕКУЩИЙ срез (номер или имя) [Enter = {default_curr}]: ").strip()
+            radar_file = resolve_user_file_choice(raw_curr, avail, default_curr)
+
+            raw_prev = input("Выберите ПРЕДЫДУЩИЙ срез для сравнения (номер, имя или Enter = пропустить): ").strip()
+            prev_file = resolve_user_file_choice(raw_prev, avail, None)
+            if prev_file == radar_file:
+                print("  [!] Предыдущий файл совпадает с текущим — сравнение отключено.")
+                prev_file = None
+        else:
+            radar_file = input("Введите путь к текущему файлу радара [radar_v7.csv]: ").strip() or "radar_v7.csv"
+            prev_file = input("Введите путь к предыдущему файлу радара [Enter = пропустить]: ").strip() or None
+    else:
+        radar_file = resolve_user_file_choice(args.radar, avail, args.radar)
+        prev_file = resolve_user_file_choice(args.prev, avail, None) if args.prev else None
+
+    disease_choice = args.disease.strip()
+    if not disease_choice:
+        print("\nВыберите болезнь для расчёта:")
+        print("  1 — Только РПЖ (рак предстательной железы)")
+        print("  2 — Только Инфаркт / ИБС")
+        print("  3 — И то, и другое (все кандидаты) [Enter = 3]")
+        disease_choice = input("Выбор [3]: ").strip() or "3"
+
+    auto_out = build_auto_output_filename(radar_file, prev_file, disease_choice)
+    if args.out:
+        out_file = args.out
+    elif interactive_mode:
+        out_file = input(f"Имя выходного файла [Enter = {auto_out}]: ").strip() or auto_out
+    else:
+        out_file = auto_out
+
+    rf_file = args.rf
+    if not os.path.exists(rf_file):
+        rf_matches = sorted(glob.glob("Izvarino_RF_Baseline*.xlsx"))
+        if rf_matches:
+            rf_file = rf_matches[-1]
+
+    df_c, df_drop = build_excel(radar_file, rf_file, out_file, args.min_fit, disease_choice, prev_radar_path=prev_file)
+    print(f"\nГотово: {out_file}")
+    print(f"  Текущий срез:    {radar_file} (кандидатов: {len(df_c)}, лидер: {df_c.iloc[0]['Молекула']})")
+    if prev_file:
+        print(f"  Предыдущий срез: {prev_file} (выбыло из активного окна: {len(df_drop)})")

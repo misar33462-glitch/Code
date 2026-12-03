@@ -1,0 +1,989 @@
+import argparse
+import json
+import os
+import re
+import sqlite3
+import time
+import xml.etree.ElementTree as ET
+from datetime import date, timedelta
+import pandas as pd
+import requests
+
+OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
+MODEL_NAME = "qwen2.5:7b"
+DB_PATH = "radar.db"
+RF_BASELINE_XLSX = "Izvarino_RF_Baseline_2026.xlsx"
+OUTPUT_EXCEL = "Radar_Output_Ollama_v7.xlsx"
+OUTPUT_CSV = "radar_v7.csv"
+
+LOCAL_SESSION = requests.Session()
+LOCAL_SESSION.trust_env = False
+
+WEB_SESSION = requests.Session()
+WEB_SESSION.headers.update({"User-Agent": "IzvarinoPharmaRnDRadar/2.0"})
+
+MOL_SYNONYMS = {
+    "TT00420": "TINENGOTINIB",
+    "LY4636581": "VERVE-102",
+}
+
+KNOWN_MODALITY_OVERRIDES = {
+    "VERVE-102": "cell_gene_rna",
+    "LY4636581": "cell_gene_rna",
+    "EDIT-401": "cell_gene_rna",
+    "RBD1119": "cell_gene_rna",
+}
+
+PRESET_DISEASES = {
+    "РПЖ": {
+        "ct_cond": "Prostate Cancer",
+        "epmc_core": '"prostate cancer" OR "mCRPC" OR "mHSPC" OR "nmCRPC"',
+        "pubmed_core": '"prostate cancer"[Title/Abstract] OR "mCRPC"[Title/Abstract]',
+    },
+    "Инфаркт / ИБС": {
+        "ct_cond": "Myocardial Infarction OR Coronary Artery Disease",
+        "epmc_core": '"myocardial infarction" OR "coronary artery disease" OR "acute coronary syndrome"',
+        "pubmed_core": '"myocardial infarction"[Title/Abstract] OR "coronary artery disease"[Title/Abstract]',
+    },
+}
+
+RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "evidence_quote": {"type": "string"},
+        "is_target_disease_relevant": {"type": "boolean"},
+        "molecule_name": {"type": "string"},
+        "modality": {
+            "type": "string",
+            "enum": [
+                "small_molecule",
+                "peptide_injection",
+                "antibody_adc",
+                "cell_gene_rna",
+                "unknown",
+            ],
+        },
+        "route": {
+            "type": "string",
+            "enum": ["oral", "injection_infusion", "other", "unknown"],
+        },
+        "is_novel_molecule": {"type": "boolean"},
+        "is_ddi_or_supportive_only": {"type": "boolean"},
+        "target_cohort": {
+            "type": "string",
+            "enum": [
+                "mCRPC",
+                "mHSPC",
+                "nmCRPC",
+                "localized_PCa",
+                "PCa_other",
+                "AMI",
+                "CAD_secondary_prevention",
+                "MI_CAD_other",
+                "other_disease_cohort",
+            ],
+        },
+        "summary_ru": {"type": "string"},
+    },
+    "required": [
+        "evidence_quote",
+        "is_target_disease_relevant",
+        "molecule_name",
+        "modality",
+        "route",
+        "is_novel_molecule",
+        "is_ddi_or_supportive_only",
+        "target_cohort",
+        "summary_ru",
+    ],
+}
+
+SYSTEM_PROMPT = """You are a strict pharmaceutical R&D data extractor analyzing clinical trial records and scientific articles (Phase I–II) for the requested target disease category.
+
+YOUR SOLE TASK: Extract verified facts strictly from the provided text and return a valid JSON object matching the schema. Do NOT guess, do NOT extrapolate, and do NOT invent facts not explicitly stated in the text.
+
+CRITICAL ANTI-HALLUCINATION RULES:
+1. TARGET DISEASE RELEVANCE FIRST (is_target_disease_relevant):
+   - Set true ONLY if the primary patients in the trial/article actually have the specified Disease category (e.g., prostate cancer for РПЖ; myocardial infarction, coronary artery disease, atherosclerosis, or severe dyslipidemia/LDL-C cardiovascular risk for Инфаркт / ИБС; or the requested custom disease).
+   - Set false if the study is primarily about another cancer (gastric/gastroesophageal GEA, lung NSCLC, breast, pancreatic, colorectal, ovarian) or an unrelated condition (osteoarthritis, rheumatoid arthritis, PTSD, fibromyalgia) where the target disease is only mentioned in passing.
+   - Set false for single-patient case reports.
+
+2. EVIDENCE QUOTE (evidence_quote):
+   - Copy 1–2 short verbatim phrases from the input text justifying molecule_name, modality, and route.
+   - If modality or route is not mentioned, write "Modality/route not stated in text."
+
+3. INVESTIGATIONAL MOLECULE ONLY (molecule_name):
+   - Extract ONLY the primary investigational drug name or code (e.g., "tinengotinib", "JNJ-101556143", "RBD1119").
+   - Copy exact Latin spelling verbatim. NEVER transliterate to Cyrillic.
+   - NEVER extract active comparators, standard-of-care, or background drugs (clopidogrel, enzalutamide, apalutamide, darolutamide, abiraterone, docetaxel, prednisone, aspirin, placebo) unless tested as the sole investigational agent for a new indication.
+   - If no specific drug name/code is tested, output "UNNAMED".
+
+4. STRICT MODALITY CLASSIFICATION (modality):
+   - "cell_gene_rna": ANY stem cells, CAR-T, TCR, CRISPR, base editing, gene editing, gene therapy, viral vector (AAV/lentivirus), mRNA, siRNA, antisense oligonucleotide (ASO), shRNA.
+   - "antibody_adc": ANY monoclonal/bispecific/trispecific antibody, T-cell engager (TCE), ADC (antibody-drug conjugate), fusion protein, or INN ending in -mab, -tug, -bart, -mig, -cept.
+   - "peptide_injection": Peptides, recombinant proteins, vaccines, or non-antibody biologics given by injection/infusion.
+   - "small_molecule": ONLY if the text explicitly confirms a small molecule / chemical inhibitor / degrader OR an oral dosage form (tablet, capsule, PO, oral) AND none of the biologic/gene/cell classes apply.
+   - "unknown": If modality is NOT explicitly stated in the text. NEVER guess "small_molecule".
+
+5. ROUTE OF ADMINISTRATION (route):
+   - "oral": ONLY if the text explicitly contains "oral", "orally", "tablet", "capsule", "PO", or "by mouth".
+   - "injection_infusion": If IV, SC, IM, subcutaneous, intravenous, infusion, injection, intratumoral, or intracoronary is mentioned.
+   - "other": Topical, inhaled, etc.
+   - "unknown": If route is NOT explicitly stated.
+
+6. STUDY TYPE & NOVELTY FLAGS:
+   - is_ddi_or_supportive_only = true ONLY if the ENTIRE study is solely a drug-drug interaction (DDI), bioequivalence, food-effect, or supportive care study for side effects (e.g., hot flashes / fezolinetant).
+   - is_novel_molecule = true if the investigational agent is an unapproved NME/code name. Set false for already globally approved drugs.
+
+7. TARGET COHORT (target_cohort):
+   - Prostate cancer: "mCRPC", "mHSPC", "nmCRPC", "localized_PCa", "PCa_other"
+   - MI / CAD: "AMI", "CAD_secondary_prevention", "MI_CAD_other"
+   - Other custom disease: "other_disease_cohort"
+
+8. RUSSIAN SUMMARY (summary_ru):
+   - Write 1–2 concise factual sentences strictly in Russian Cyrillic (keep only Latin drug codes/INNs and standard abbreviations like mCRPC, CAD, PSA, hsCRP).
+   - STRICTLY FORBIDDEN: ANY Chinese/Japanese characters, markdown fences, or JSON snippets.
+"""
+
+MODALITY_RU = {
+    "small_molecule": "таблетки / малая молекула",
+    "peptide_injection": "пептид / инъекция",
+    "antibody_adc": "антитело / ADC",
+    "cell_gene_rna": "клеточная / генная / РНК-терапия",
+    "unknown": "не указано (уточнить)",
+}
+ROUTE_RU = {
+    "oral": "перорально (таблетки/капсулы)",
+    "injection_infusion": "инъекция / инфузия",
+    "other": "другое",
+    "unknown": "не указано",
+}
+COHORT_RU = {
+    "mCRPC": "mCRPC",
+    "mHSPC": "mHSPC",
+    "nmCRPC": "nmCRPC",
+    "localized_PCa": "Локализованный РПЖ",
+    "PCa_other": "РПЖ (прочее)",
+    "AMI": "Острый ИМ (AMI)",
+    "CAD_secondary_prevention": "ИБС / атеросклероз (вторичная профилактика)",
+    "MI_CAD_other": "ИМ / ИБС (прочее)",
+    "other_disease_cohort": "Целевая когорта (иная нозология)",
+}
+
+CELL_GENE_RE = re.compile(
+    r"\b(car-?t|tcr-?t|stem\s*cells?|mesenchymal|crispr|base\s*edit\w*|gene\s*edit\w*|"
+    r"gene\s*therap\w*|sirna|shrna|mrna|antisense|oligonucleotide|viral\s*vector|"
+    r"aav\d*|lentivir\w*|cell\s*therap\w*|allogeneic\s+t|gamma[\s-]?delta|γδ)\b",
+    re.I,
+)
+ANTIBODY_TEXT_RE = re.compile(
+    r"\b(monoclonal\s+antibod\w*|bispecific|trispecific|antibody[\s-]drug\s+conjugate|"
+    r"adc\b|t[\s-]cell\s+engager|fusion\s+protein|immunoconjugate)\b",
+    re.I,
+)
+ANTIBODY_INN_RE = re.compile(r"\b[a-z][a-z0-9-]{3,}(mab|tug|bart|mig|cept)\b", re.I)
+NOT_INN_WORDS = {"intercept", "concept", "accept", "except", "receipt", "percept", "suscept"}
+
+ORAL_RE = re.compile(
+    r"\b(oral|orally|tablet|tablets|capsule|capsules|p\.?o\.?|by\s+mouth|film-coated)\b",
+    re.I,
+)
+INJ_RE = re.compile(
+    r"\b(intravenous\w*|subcutaneous\w*|intramuscular\w*|intratumoral\w*|intracoronary|"
+    r"infusion|injection|injectable|i\.?v\.?|s\.?c\.?)\b",
+    re.I,
+)
+STRICT_SUPPORTIVE_RE = re.compile(
+    r"\b(vasomotor\s+symptoms|hot\s+flash\w*|bioequivalence)\b", re.I
+)
+DDI_FOOD_RE = re.compile(r"\b(drug[\s-]drug\s+interaction|ddi\b|food[\s-]effect)\b", re.I)
+BROADER_CLINICAL_RE = re.compile(
+    r"\b(single\s+ascending\s+dose|\bsad\b|multiple\s+ascending\s+dose|\bmad\b|"
+    r"dose[\s-]escalation|first[\s-]in[\s-]human|efficacy\s+and\s+safety|multiple\s+doses\s+of\b)\b",
+    re.I,
+)
+RADIO_RE = re.compile(
+    r"68ga|177lu|225ac|18f|223ra|ra223|lutetium|actinium|gallium|radium|radioligand|radiopharm",
+    re.I,
+)
+CASE_REPORT_RE = re.compile(
+    r"\b(case\s+report|a\s+case\s+of|we\s+present\s+a\s+\d+[\s-]year[\s-]old|case\s+presentation)\b",
+    re.I,
+)
+OFF_TARGET_CANCER_OTHER_RE = re.compile(
+    r"\b(gastroesophageal|gastric\s+cancer|adenocarcinoma\s+of\s+the\s+stomach|\bgea\b|"
+    r"non-small\s+cell\s+lung|\bnsclc\b|breast\s+cancer|pancreatic\s+cancer|colorectal\s+cancer|"
+    r"hepatocellular|ovarian\s+cancer|rheumatoid\s+arthritis|osteoarthritis|"
+    r"fibromyalgia|post-traumatic\s+stress|\bptsd\b|alzheimer|parkinson|psoriasis|asthma)\b",
+    re.I,
+)
+RPZ_DETECT_RE = re.compile(r"\b(prostat\w*|mcrpc|mhspc|nmcrpc|crpc|cspc|androgen\s+receptor)\b", re.I)
+IM_DETECT_RE = re.compile(
+    r"\b(myocardial|infarction|coronary|atherosclero\w*|acute\s+coronary|stemi|nstemi|"
+    r"ischemic\s+heart|ldl-c|pcsk9|hypercholesterol\w*|angina)\b",
+    re.I,
+)
+INDUSTRY_HINT_RE = re.compile(
+    r"(\b(ltd|limited|inc|llc|corp|co\.|company|pharma\w*|biotech\w*|therapeutics|"
+    r"biosciences|biopharma|oncology|medicines|gmbh|s\.l\.|a\.g\.|k\.k\.)\b|"
+    r"株式会社|薬品|製薬|药业|制药|医药|生物)",
+    re.I,
+)
+ACADEMY_RE = re.compile(
+    r"\b(university|hospital|medical\s+college|ministry\s+of|national\s+cancer\s+center)\b",
+    re.I,
+)
+BAD_SUMMARY_RE = re.compile(
+    r"([\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]|```|\"molecule_name\"|\bJSON\b)", re.I
+)
+
+
+def clean_val(v) -> str:
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return ""
+    s = str(v).strip()
+    return "" if s.lower() == "nan" else s
+
+
+def normalize_molecule_key(name: str) -> str:
+    s = clean_val(name).upper()
+    s = re.sub(r"[®™]", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    compact = re.sub(r"[^A-Z0-9]", "", s)
+    if compact in MOL_SYNONYMS:
+        return MOL_SYNONYMS[compact]
+    if s in MOL_SYNONYMS:
+        return MOL_SYNONYMS[s]
+    return s
+
+
+def detect_country_region(rec_id: str, sponsor: str, locations_str: str = "") -> str:
+    text = f"{rec_id} {sponsor} {locations_str}"
+    tags = []
+    if re.search(r"\b(JPRN|jRCT|PMDA)\b|Japan|株式会社|薬品|製薬", text, re.I):
+        tags.append("Япония")
+    if re.search(r"\b(ChiCTR|CTR20\d+|NMPA|CDE)\b|China|Nanjing|Beijing|Shanghai|Suzhou|Hangzhou|药业|制药|医药", text, re.I):
+        tags.append("Китай")
+    if re.search(r"\b(NCT\d+|FDA)\b|United States|USA|California|Massachusetts|New Jersey|New York", text, re.I):
+        tags.append("США")
+    return " / ".join(tags) if tags else "Международное / прочие"
+
+
+def detect_disease_from_text(text: str, default_label: str = "РПЖ") -> str:
+    has_rpz = bool(RPZ_DETECT_RE.search(text))
+    has_im = bool(IM_DETECT_RE.search(text))
+    if has_rpz and not has_im:
+        return "РПЖ"
+    if has_im and not has_rpz:
+        return "Инфаркт / ИБС"
+    return default_label
+
+
+def fetch_clinicaltrials_api(disease_label: str, cond_query: str, date_from: str, date_to: str, max_records: int = 150) -> pd.DataFrame:
+    url = "https://clinicaltrials.gov/api/v2/studies"
+    rows = []
+    page_token = None
+
+    while len(rows) < max_records:
+        params = {
+            "query.cond": cond_query,
+            "query.term": f"AREA[StudyFirstPostDate]RANGE[{date_from},{date_to}]",
+            "filter.advanced": "AREA[Phase](EARLY_PHASE1 OR PHASE1 OR PHASE2) AND AREA[LeadSponsorClass]INDUSTRY",
+            "pageSize": min(100, max_records - len(rows)),
+            "format": "json",
+        }
+        if page_token:
+            params["pageToken"] = page_token
+
+        resp = WEB_SESSION.get(url, params=params, timeout=60)
+        resp.raise_for_status()
+        data = resp.json()
+        studies = data.get("studies", [])
+        if not studies:
+            break
+
+        for st in studies:
+            ps = st.get("protocolSection", {})
+            ident = ps.get("identificationModule", {})
+            design = ps.get("designModule", {})
+            sponsor = ps.get("sponsorCollaboratorsModule", {}).get("leadSponsor", {})
+            conds = ps.get("conditionsModule", {}).get("conditions", [])
+            intervs = ps.get("armsInterventionsModule", {}).get("interventions", [])
+            desc = ps.get("descriptionModule", {})
+            status = ps.get("statusModule", {})
+            locs = ps.get("contactsLocationsModule", {}).get("locations", [])
+
+            nct_id = ident.get("nctId", "")
+            interv_parts = []
+            for iv in intervs:
+                iv_type = iv.get("type", "")
+                iv_name = iv.get("name", "")
+                iv_desc = iv.get("description", "")
+                interv_parts.append(f"{iv_type}: {iv_name}" + (f" ({iv_desc[:250]})" if iv_desc else ""))
+
+            brief_sum = desc.get("briefSummary", "")
+            det_desc = desc.get("detailedDescription", "")
+            full_summary = f"{brief_sum}\n{det_desc[:1200]}".strip()
+
+            countries = sorted({loc.get("country", "") for loc in locs if loc.get("country")})
+            sp_name = sponsor.get("name", "")
+            first_post = status.get("studyFirstPostDateStruct", {}).get("date", "")
+            last_upd = status.get("lastUpdatePostDateStruct", {}).get("date", "")
+            overall_st = status.get("overallStatus", "ACTIVE")
+
+            rows.append({
+                "NCT Number": nct_id,
+                "EventDate": last_upd or first_post,
+                "PubDate": first_post,
+                "Study Title": ident.get("briefTitle") or ident.get("officialTitle", ""),
+                "Phases": "|".join(design.get("phases", [])),
+                "OverallStatus": overall_st,
+                "Sponsor": sp_name,
+                "CountryRegion": detect_country_region(nct_id, sp_name, "; ".join(countries)),
+                "Funder Type": sponsor.get("class", ""),
+                "Enrollment": design.get("enrollmentInfo", {}).get("count", ""),
+                "Conditions": "; ".join(conds),
+                "Interventions": " | ".join(interv_parts),
+                "Brief Summary": full_summary,
+                "Study Design": design.get("designInfo", {}).get("primaryPurpose", ""),
+                "Study URL": f"https://clinicaltrials.gov/study/{nct_id}",
+                "Disease": disease_label,
+                "Source": "ClinicalTrials.gov (API)",
+                "RecordType": "trial",
+            })
+
+        page_token = data.get("nextPageToken")
+        if not page_token:
+            break
+
+    print(f"  [ClinicalTrials.gov] {disease_label}: загружено {len(rows)} КИ ({date_from}..{date_to})")
+    return pd.DataFrame(rows)
+
+
+def fetch_europepmc_api(disease_label: str, query_core: str, date_from: str, date_to: str, max_records: int = 30) -> pd.DataFrame:
+    url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+    query = (
+        f'({query_core}) AND ("phase 1" OR "phase 2" OR "phase I" OR "phase II") '
+        f'AND (drug OR inhibitor OR degrader OR therapy OR clinical trial) '
+        f'AND FIRST_PDATE:[{date_from} TO {date_to}]'
+    )
+    params = {
+        "query": query,
+        "format": "json",
+        "resultType": "core",
+        "pageSize": min(100, max_records),
+        "sort": "P_PDATE_D desc",
+    }
+    resp = WEB_SESSION.get(url, params=params, timeout=60)
+    resp.raise_for_status()
+    results = resp.json().get("resultList", {}).get("result", [])
+
+    rows = []
+    for item in results:
+        pmid = item.get("pmid", "")
+        src_code = item.get("source", "MED")
+        rec_id = f"PMID:{pmid}" if pmid else f"{src_code}:{item.get('id', '')}"
+        doi = item.get("doi", "")
+        link = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else (
+            f"https://doi.org/{doi}" if doi else f"https://europepmc.org/article/{src_code}/{item.get('id', '')}"
+        )
+        title = item.get("title", "")
+        abstract = re.sub(r"<[^>]+>", " ", item.get("abstractText", ""))
+        journal = item.get("journalTitle") or item.get("bookOrReportDetails", {}).get("publisher", "") or src_code
+        pub_dt = item.get("firstPublicationDate", "")
+
+        text_low = f"{title} {abstract}".lower()
+        phase_guess = "PHASE2" if re.search(r"\bphase\s*(ii|2)\b", text_low) else "PHASE1"
+
+        rows.append({
+            "NCT Number": rec_id,
+            "EventDate": pub_dt,
+            "PubDate": pub_dt,
+            "Study Title": title,
+            "Phases": phase_guess,
+            "OverallStatus": "PUBLISHED",
+            "Sponsor": journal,
+            "CountryRegion": detect_country_region(rec_id, f"{journal} {abstract[:400]}"),
+            "Funder Type": "ARTICLE",
+            "Enrollment": "",
+            "Conditions": disease_label,
+            "Interventions": title,
+            "Brief Summary": abstract,
+            "Study Design": "ARTICLE",
+            "Study URL": link,
+            "Disease": disease_label,
+            "Source": "Europe PMC (Preprint)" if src_code == "PPR" else "Europe PMC (Статья)",
+            "RecordType": "article",
+        })
+
+    print(f"  [Europe PMC] {disease_label}: загружено {len(rows)} статей/препринтов ({date_from}..{date_to})")
+    return pd.DataFrame(rows)
+
+
+def fetch_pubmed_api(disease_label: str, query_core: str, date_from: str, date_to: str, max_records: int = 30) -> pd.DataFrame:
+    esearch_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+    efetch_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+
+    term = f'({query_core}) AND ("Phase I"[Title/Abstract] OR "Phase II"[Title/Abstract] OR "Phase 1"[Title/Abstract] OR "Phase 2"[Title/Abstract])'
+    time.sleep(0.7)
+    s_resp = WEB_SESSION.get(
+        esearch_url,
+        params={
+            "db": "pubmed",
+            "term": term,
+            "mindate": date_from.replace("-", "/"),
+            "maxdate": date_to.replace("-", "/"),
+            "datetype": "pdat",
+            "retmax": max_records,
+            "retmode": "json",
+        },
+        timeout=60,
+    )
+    s_resp.raise_for_status()
+    id_list = s_resp.json().get("esearchresult", {}).get("idlist", [])
+    if not id_list:
+        print(f"  [PubMed] {disease_label}: 0 статей ({date_from}..{date_to})")
+        return pd.DataFrame()
+
+    time.sleep(0.7)
+    f_resp = WEB_SESSION.get(
+        efetch_url,
+        params={"db": "pubmed", "id": ",".join(id_list), "retmode": "xml"},
+        timeout=60,
+    )
+    f_resp.raise_for_status()
+    root = ET.fromstring(f_resp.text)
+
+    rows = []
+    for art in root.findall(".//PubmedArticle"):
+        pmid = art.findtext(".//MedlineCitation/PMID", default="").strip()
+        title = "".join(art.find(".//ArticleTitle").itertext()).strip() if art.find(".//ArticleTitle") is not None else ""
+        abs_parts = ["".join(el.itertext()).strip() for el in art.findall(".//Abstract/AbstractText")]
+        abstract = " ".join(abs_parts)
+        journal = art.findtext(".//Journal/Title", default="PubMed").strip()
+        year = art.findtext(".//PubDate/Year", default="").strip()
+        month = art.findtext(".//PubDate/Month", default="").strip()
+        pub_dt = f"{year}-{month}".strip("-")
+
+        text_low = f"{title} {abstract}".lower()
+        phase_guess = "PHASE2" if re.search(r"\bphase\s*(ii|2)\b", text_low) else "PHASE1"
+
+        rows.append({
+            "NCT Number": f"PMID:{pmid}",
+            "EventDate": pub_dt,
+            "PubDate": pub_dt,
+            "Study Title": title,
+            "Phases": phase_guess,
+            "OverallStatus": "PUBLISHED",
+            "Sponsor": journal,
+            "CountryRegion": detect_country_region(f"PMID:{pmid}", f"{journal} {abstract[:400]}"),
+            "Funder Type": "ARTICLE",
+            "Enrollment": "",
+            "Conditions": disease_label,
+            "Interventions": title,
+            "Brief Summary": abstract,
+            "Study Design": "ARTICLE",
+            "Study URL": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+            "Disease": disease_label,
+            "Source": "PubMed (API)",
+            "RecordType": "article",
+        })
+
+    print(f"  [PubMed] {disease_label}: загружено {len(rows)} статей ({date_from}..{date_to})")
+    return pd.DataFrame(rows)
+
+
+def load_ictrp_xml(filepath: str, selected_diseases: list[str]) -> pd.DataFrame:
+    """Импорт выгрузки WHO ICTRP (включая jRCT/JPRN Японии и ChiCTR Китая) с автоопределением болезни."""
+    if not os.path.exists(filepath):
+        print(f"  [WHO ICTRP] Файл {filepath} не найден (пропущено).")
+        return pd.DataFrame()
+
+    tree = ET.parse(filepath)
+    trials = [el for el in tree.getroot().iter() if el.tag.split("}")[-1].lower() == "trial"]
+    default_dis = selected_diseases[0] if len(selected_diseases) == 1 else "РПЖ"
+    rows = []
+
+    for t in trials:
+        tag_map = {c.tag.split("}")[-1].lower(): (c.text.strip() if c.text else "") for c in t}
+        sponsor = tag_map.get("primary_sponsor", "")
+        is_comp = bool(INDUSTRY_HINT_RE.search(sponsor))
+        is_acad = bool(ACADEMY_RE.search(sponsor)) and not is_comp
+        trial_id = tag_map.get("trialid", "")
+        src_reg = tag_map.get("source_register", "")
+        cond_txt = tag_map.get("condition", "")
+        pub_title = tag_map.get("public_title", "")
+        sci_title = tag_map.get("scientific_title", "")
+        full_txt = f"{cond_txt} {pub_title} {sci_title}"
+
+        dis_label = detect_disease_from_text(full_txt, default_label=default_dis)
+        if selected_diseases and dis_label not in selected_diseases:
+            continue
+
+        reg_date = tag_map.get("date_registration", "")
+        rec_status = tag_map.get("recruitment_status", "") or "ACTIVE"
+
+        rows.append({
+            "NCT Number": trial_id,
+            "EventDate": reg_date,
+            "PubDate": reg_date,
+            "Study Title": pub_title or sci_title,
+            "Phases": tag_map.get("phase", ""),
+            "OverallStatus": rec_status.upper(),
+            "Sponsor": sponsor,
+            "CountryRegion": detect_country_region(f"{trial_id} {src_reg}", sponsor, tag_map.get("countries", "")),
+            "Funder Type": "INDUSTRY" if (is_comp and not is_acad) else "OTHER",
+            "Enrollment": tag_map.get("target_size", ""),
+            "Conditions": cond_txt,
+            "Interventions": tag_map.get("intervention", ""),
+            "Brief Summary": sci_title,
+            "Study Design": tag_map.get("study_design", ""),
+            "Study URL": tag_map.get("web_address", ""),
+            "Disease": dis_label,
+            "Source": f"WHO ICTRP ({src_reg})",
+            "RecordType": "trial",
+        })
+
+    print(f"  [WHO ICTRP] Загружено из {filepath}: {len(rows)} записей")
+    return pd.DataFrame(rows)
+
+
+def fast_prefilter(df: pd.DataFrame) -> pd.DataFrame:
+    keep_rows = []
+    for _, r in df.iterrows():
+        rec_type = clean_val(r.get("RecordType")) or "trial"
+        design = clean_val(r.get("Study Design")).upper()
+        interv = clean_val(r.get("Interventions"))
+        title = clean_val(r.get("Study Title"))
+        summary = clean_val(r.get("Brief Summary"))
+        text = f"{title} {interv} {summary}"
+
+        if RADIO_RE.search(text):
+            continue
+
+        if CASE_REPORT_RE.search(text):
+            continue
+
+        if rec_type == "trial":
+            if clean_val(r.get("Funder Type")).upper() != "INDUSTRY":
+                continue
+            if "DIAGNOSTIC" in design or "SUPPORTIVE_CARE" in design:
+                continue
+            if "ClinicalTrials.gov" in clean_val(r.get("Source")):
+                if "DRUG:" not in interv.upper() and "BIOLOGICAL:" not in interv.upper():
+                    continue
+        else:
+            if len(summary) < 80:
+                continue
+            if re.search(r"\b(systematic\s+review|meta-analysis|editorial|erratum|protocol\s+only)\b", title, re.I):
+                continue
+
+        keep_rows.append(r)
+    return pd.DataFrame(keep_rows)
+
+
+def rewrite_summary_ru(res: dict, row: pd.Series) -> str:
+    mol = clean_val(res.get("molecule_name"))
+    mod_ru = MODALITY_RU.get(res.get("modality", "unknown"), "не указано")
+    route_ru = ROUTE_RU.get(res.get("route", "unknown"), "не указано")
+    coh_ru = COHORT_RU.get(res.get("target_cohort", ""), "")
+    phase = clean_val(row.get("Phases"))
+
+    prompt = (
+        "Напиши ровно 1–2 коротких предложения на ЧИСТОМ РУССКОМ ЯЗЫКЕ (кириллица). "
+        "Категорически запрещены иероглифы, JSON и markdown. Название молекулы оставь латиницей.\n\n"
+        f"Молекула: {mol}\nФаза: {phase}\nМодальность: {mod_ru}\n"
+        f"Способ введения: {route_ru}\nКогорта: {coh_ru}\nНазвание: {clean_val(row.get('Study Title'))}"
+    )
+    try:
+        resp = LOCAL_SESSION.post(
+            OLLAMA_URL,
+            json={
+                "model": MODEL_NAME,
+                "messages": [
+                    {"role": "system", "content": "Ты медицинский редактор. Отвечай строго по-русски."},
+                    {"role": "user", "content": prompt},
+                ],
+                "stream": False,
+                "options": {"temperature": 0.0, "num_predict": 260},
+            },
+            timeout=90,
+        )
+        if resp.status_code == 200:
+            cleaned = resp.json()["message"]["content"].strip()
+            if cleaned and not BAD_SUMMARY_RE.search(cleaned):
+                return cleaned
+    except Exception:
+        pass
+
+    return f"Источник ({clean_val(row.get('Source'))}) рассматривает препарат {mol} (модальность: {mod_ru}; путь введения: {route_ru}) в когорте «{coh_ru}»."
+
+
+def analyze_with_ollama(row: pd.Series) -> dict:
+    for abs_limit in (2000, 900):
+        user_text = (
+            f"Record type: {clean_val(row.get('RecordType'))}\n"
+            f"Target Disease category: {clean_val(row.get('Disease'))}\n"
+            f"ID: {clean_val(row.get('NCT Number'))}\n"
+            f"Phase: {clean_val(row.get('Phases'))}\n"
+            f"Status: {clean_val(row.get('OverallStatus'))}\n"
+            f"Sponsor/Journal: {clean_val(row.get('Sponsor'))}\n"
+            f"Title: {clean_val(row.get('Study Title'))}\n"
+            f"Interventions: {clean_val(row.get('Interventions'))}\n"
+            f"Abstract/Summary: {clean_val(row.get('Brief Summary'))[:abs_limit]}"
+        )
+        payload = {
+            "model": MODEL_NAME,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_text},
+            ],
+            "format": RESPONSE_SCHEMA,
+            "stream": False,
+            "options": {"temperature": 0.0, "num_ctx": 8192, "num_predict": 1024, "repeat_penalty": 1.05},
+        }
+        try:
+            resp = LOCAL_SESSION.post(OLLAMA_URL, json=payload, timeout=180)
+            if resp.status_code != 200:
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:250]}")
+            return json.loads(resp.json()["message"]["content"])
+        except Exception as e:
+            last_err = e
+            continue
+
+    print(f"    [!] Ошибка Ollama на {row.get('NCT Number')}: {last_err}")
+    return {
+        "evidence_quote": "",
+        "is_target_disease_relevant": False,
+        "molecule_name": "ERROR",
+        "modality": "unknown",
+        "route": "unknown",
+        "is_novel_molecule": False,
+        "is_ddi_or_supportive_only": False,
+        "target_cohort": "PCa_other" if row.get("Disease") == "РПЖ" else "MI_CAD_other",
+        "summary_ru": f"Ошибка Ollama: {last_err}",
+    }
+
+
+def apply_guardrails(ai_res: dict, row: pd.Series) -> tuple[dict, str]:
+    res = dict(ai_res)
+    flags = []
+    raw_text = f"{clean_val(row.get('Study Title'))} {clean_val(row.get('Interventions'))} {clean_val(row.get('Brief Summary'))}"
+    mol = clean_val(res.get("molecule_name"))
+    mol_key = normalize_molecule_key(mol)
+    mod = res.get("modality", "unknown")
+    route = res.get("route", "unknown")
+    dis = clean_val(row.get("Disease"))
+
+    if dis in ("РПЖ", "Инфаркт / ИБС") and OFF_TARGET_CANCER_OTHER_RE.search(raw_text):
+        if res.get("is_target_disease_relevant", True):
+            res["is_target_disease_relevant"] = False
+            flags.append("отсев->нецелевая_нозология")
+
+    if mol_key in KNOWN_MODALITY_OVERRIDES:
+        forced_mod = KNOWN_MODALITY_OVERRIDES[mol_key]
+        if mod != forced_mod:
+            res["modality"] = forced_mod
+            flags.append(f"справочник->{forced_mod}")
+    elif CELL_GENE_RE.search(raw_text):
+        if mod != "cell_gene_rna":
+            res["modality"] = "cell_gene_rna"
+            flags.append("перебито->cell_gene_rna")
+    elif ANTIBODY_TEXT_RE.search(raw_text) or (
+        ANTIBODY_INN_RE.search(mol) and mol.lower() not in NOT_INN_WORDS
+    ):
+        if mod != "antibody_adc":
+            res["modality"] = "antibody_adc"
+            flags.append("перебито->antibody_adc")
+
+    if route == "oral" and not ORAL_RE.search(raw_text):
+        res["route"] = "injection_infusion" if INJ_RE.search(raw_text) else "unknown"
+        flags.append(f"oral_не_подтверждён->{res['route']}")
+
+    if res["modality"] == "small_molecule" and res["route"] == "injection_infusion" and not ORAL_RE.search(raw_text):
+        flags.append("малая_молекула_инъекция")
+
+    is_strict_supp = bool(STRICT_SUPPORTIVE_RE.search(raw_text))
+    is_pure_ddi = bool(DDI_FOOD_RE.search(raw_text)) and not bool(BROADER_CLINICAL_RE.search(raw_text))
+    if (is_strict_supp or is_pure_ddi) and not res.get("is_ddi_or_supportive_only"):
+        res["is_ddi_or_supportive_only"] = True
+        flags.append("перебито->DDI/supportive")
+    elif res.get("is_ddi_or_supportive_only") and bool(BROADER_CLINICAL_RE.search(raw_text)) and not is_strict_supp:
+        res["is_ddi_or_supportive_only"] = False
+        flags.append("снят_ложный_DDI")
+
+    summary_now = clean_val(res.get("summary_ru"))
+    if BAD_SUMMARY_RE.search(summary_now) or len(summary_now) < 15:
+        res["summary_ru"] = rewrite_summary_ru(res, row)
+        flags.append("summary_очищен_авто")
+
+    return res, "; ".join(flags)
+
+
+def assign_track_and_score(res: dict, phase: str, overall_status: str = "") -> tuple[str, int]:
+    mod = res.get("modality", "unknown")
+    route = res.get("route", "unknown")
+    novel = bool(res.get("is_novel_molecule", False))
+    ddi_only = bool(res.get("is_ddi_or_supportive_only", False))
+    relevant = bool(res.get("is_target_disease_relevant", True))
+    mol = res.get("molecule_name", "")
+    phase_u = clean_val(phase).upper()
+    st_u = clean_val(overall_status).upper()
+    is_phase2 = ("PHASE2" in phase_u) or ("PHASE 2" in phase_u) or ("II" in phase_u and "III" not in phase_u)
+
+    if not relevant:
+        return "Отсев (другая нозология)", 0
+
+    if ddi_only or mol in ("ERROR", "UNNAMED"):
+        return "Отсев (DDI / без молекулы)", 0
+
+    if any(bad_st in st_u for bad_st in ("TERMINATED", "WITHDRAWN", "SUSPENDED")):
+        return f"Остановлено ({st_u})", 0
+
+    if mod == "cell_gene_rna":
+        score = 5 if (novel and is_phase2) else (4 if novel else 2)
+        return "Трек 2: Разработка и исследования (CAR-T / клетки)", score
+
+    if mod == "small_molecule" and route == "oral" and novel:
+        return "Трек 1: Производство (таблетки)", (5 if is_phase2 else 4)
+
+    if mod == "small_molecule" and route == "unknown" and novel:
+        return "Трек 1: Производство (уточнить форму)", 3
+
+    if mod in ("peptide_injection", "antibody_adc", "small_molecule") and novel:
+        return "Резерв (инъекции / антитела)", (2 if is_phase2 else 1)
+
+    if mod == "unknown" and novel:
+        return "На проверку (модальность не указана)", 2
+
+    return "Резерв (не новая молекула)", 1
+
+
+def load_rf_baseline_molecules(filepath: str) -> set[str]:
+    if not os.path.exists(filepath):
+        return set()
+    try:
+        df_rf = pd.read_excel(filepath, sheet_name="Рынок_РФ_Цены_Патенты")
+        return {normalize_molecule_key(x) for x in df_rf["МНН (EN)"].dropna().tolist()}
+    except Exception:
+        return set()
+
+
+def deduplicate_by_molecule(df_all_out: pd.DataFrame) -> pd.DataFrame:
+    df = df_all_out.copy()
+    df["_N_num"] = pd.to_numeric(df["Выборка_N"], errors="coerce").fillna(0)
+    df["_mol_key"] = df["Молекула"].apply(normalize_molecule_key)
+
+    unnamed_mask = df["_mol_key"].isin(["", "UNNAMED", "ERROR"])
+    df.loc[unnamed_mask, "_mol_key"] = "UNIQ_" + df.loc[unnamed_mask, "ID"].astype(str)
+
+    df = df.sort_values(
+        by=["Оценка_Fit_0_5", "Таблетка_малая_молекула", "_N_num"],
+        ascending=[False, False, False],
+    )
+
+    agg_rows = []
+    for (_, _), grp in df.groupby(["Болезнь", "_mol_key"], sort=False):
+        best = grp.iloc[0].to_dict()
+        best["Кол_во_упоминаний"] = len(grp)
+        best["Все_ID"] = "; ".join(grp["ID"].astype(str).unique())
+        best["Все_источники"] = "; ".join(grp["Источник"].astype(str).unique())
+        agg_rows.append(best)
+
+    df_dedup = pd.DataFrame(agg_rows).drop(columns=["_N_num", "_mol_key"])
+    return df_dedup.sort_values(
+        by=["Оценка_Fit_0_5", "Таблетка_малая_молекула", "Кол_во_упоминаний"],
+        ascending=[False, False, False],
+    )
+
+
+def parse_diseases_selection(raw_choice: str) -> list[tuple[str, dict]]:
+    choice = clean_val(raw_choice)
+    low = choice.lower()
+
+    if low in ("", "3", "all", "оба", "обе", "both", "1,2"):
+        return [(k, PRESET_DISEASES[k]) for k in ("РПЖ", "Инфаркт / ИБС")]
+    if low in ("1", "rpz", "рпж", "prostate"):
+        return [("РПЖ", PRESET_DISEASES["РПЖ"])]
+    if low in ("2", "im", "им", "ибс", "mi", "cad"):
+        return [("Инфаркт / ИБС", PRESET_DISEASES["Инфаркт / ИБС"])]
+
+    selected = []
+    for part in choice.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" in part:
+            ru_lbl, en_q = [x.strip() for x in part.split(":", 1)]
+        else:
+            ru_lbl, en_q = part, part
+        selected.append((
+            ru_lbl,
+            {
+                "ct_cond": en_q,
+                "epmc_core": f'"{en_q}"',
+                "pubmed_core": f'"{en_q}"[Title/Abstract]',
+            },
+        ))
+    return selected or [(k, PRESET_DISEASES[k]) for k in ("РПЖ", "Инфаркт / ИБС")]
+
+
+def ask_user_params():
+    default_to = date.today().isoformat()
+    default_from = (date.today() - timedelta(days=90)).isoformat()
+
+    print("=== R&D-РАДАР «ИЗВАРИНО ФАРМА» ===")
+    print("Выберите болезни для поиска:")
+    print("  1 — Только РПЖ (рак предстательной железы)")
+    print("  2 — Только Инфаркт / ИБС")
+    print("  3 — Обе болезни (РПЖ + Инфаркт / ИБС) [Enter = 3]")
+    raw_dis = input("Болезни [3]: ").strip() or "3"
+    if raw_dis not in ("1", "2", "3"):
+        print("  [!] Неизвестный код, выбран режим по умолчанию: 3 (Обе болезни)")
+        raw_dis = "3"
+    selected_diseases = parse_diseases_selection(raw_dis)
+
+    d_from = input(f"Дата начала (ГГГГ-ММ-ДД) [Enter = {default_from}]: ").strip() or default_from
+    d_to = input(f"Дата окончания (ГГГГ-ММ-ДД) [Enter = {default_to}]: ").strip() or default_to
+
+    print("\nВыберите источники (через запятую, Enter = 1,2):")
+    print("  1 — ClinicalTrials.gov (API v2, КИ фазы I–II)")
+    print("  2 — Europe PMC (API: статьи PubMed + препринты medRxiv/bioRxiv)")
+    print("  3 — PubMed (API: прямой поиск статей)")
+    print("  4 — Локальный ICTRP-Results.xml (США, Япония jRCT, Китай ChiCTR)")
+    raw_src = input("Источники [1,2]: ").strip() or "1,2"
+    sources = {s.strip() for s in raw_src.split(",")}
+
+    max_art = 25
+    if "2" in sources or "3" in sources:
+        raw_lim = input("Лимит статей на каждую болезнь с сайта [Enter = 25]: ").strip()
+        if raw_lim.isdigit():
+            max_art = int(raw_lim)
+
+    return selected_diseases, d_from, d_to, sources, max_art
+
+
+def main():
+    parser = argparse.ArgumentParser(description="R&D-радар перспективных молекул Изварино Фарма")
+    parser.add_argument("--diseases", default="", help="1 (РПЖ) | 2 (ИМ/ИБС) | 3 (обе) | 'Название:Query'")
+    parser.add_argument("--date-from", default="", help="Дата начала ГГГГ-ММ-ДД")
+    parser.add_argument("--date-to", default="", help="Дата окончания ГГГГ-ММ-ДД")
+    parser.add_argument("--sources", default="", help="Источники через запятую: 1,2,3,4")
+    parser.add_argument("--max-art", type=int, default=25, help="Лимит статей на болезнь")
+    parser.add_argument("--ictrp", default="ICTRP-Results.xml", help="Путь к файлу WHO ICTRP XML")
+    args = parser.parse_args()
+
+    if args.diseases or args.date_from or args.date_to or args.sources:
+        selected_diseases = parse_diseases_selection(args.diseases or "3")
+        date_to = args.date_to or date.today().isoformat()
+        date_from = args.date_from or (date.today() - timedelta(days=90)).isoformat()
+        sources = {s.strip() for s in (args.sources or "1,2").split(",")}
+        max_art = args.max_art
+    else:
+        selected_diseases, date_from, date_to, sources, max_art = ask_user_params()
+
+    load_date_str = date.today().isoformat()
+    slice_tag = f"Срез_{date_from}_{date_to}"
+    rf_mols = load_rf_baseline_molecules(RF_BASELINE_XLSX)
+
+    print(f"\n1. Загрузка данных за период {date_from} — {date_to} по болезням: {[d[0] for d in selected_diseases]}...")
+    dfs = []
+
+    for dis_label, cfg in selected_diseases:
+        if "1" in sources:
+            dfs.append(fetch_clinicaltrials_api(dis_label, cfg["ct_cond"], date_from, date_to))
+        if "2" in sources:
+            dfs.append(fetch_europepmc_api(dis_label, cfg["epmc_core"], date_from, date_to, max_records=max_art))
+        if "3" in sources:
+            dfs.append(fetch_pubmed_api(dis_label, cfg["pubmed_core"], date_from, date_to, max_records=max_art))
+
+    if "4" in sources:
+        dfs.append(load_ictrp_xml(args.ictrp, [d[0] for d in selected_diseases]))
+
+    non_empty = [d for d in dfs if not d.empty]
+    if not non_empty:
+        print("За выбранный период данных не найдено.")
+        return
+
+    df_all = pd.concat(non_empty, ignore_index=True)
+    df_all = df_all.drop_duplicates(subset=["NCT Number"], keep="first")
+    print(f"Всего уникальных записей (КИ + статьи) после дедупликации по ID: {len(df_all)}")
+
+    print("2. Предварительная фильтрация (Python)...")
+    df_clean = fast_prefilter(df_all)
+    print(f"После отсева радиофармы, диагностики, case report и обзоров осталось: {len(df_clean)}")
+
+    print(f"3. Анализ через локальную Ollama ({MODEL_NAME})...")
+    results = []
+    for i, (_, row) in enumerate(df_clean.iterrows(), 1):
+        print(f"  [{i}/{len(df_clean)}] [{row['Disease']}] [{row['Source']}] {row['NCT Number']} — {clean_val(row['Study Title'])[:45]}...")
+        raw_ai = analyze_with_ollama(row)
+        checked_ai, guardrail_note = apply_guardrails(raw_ai, row)
+        track_name, fit_score = assign_track_and_score(
+            checked_ai, row.get("Phases", ""), row.get("OverallStatus", "")
+        )
+
+        mol_key = normalize_molecule_key(checked_ai["molecule_name"])
+        in_rf = "Да" if (mol_key and mol_key in rf_mols) else "Нет"
+
+        results.append({
+            "Болезнь": row["Disease"],
+            "ID": row["NCT Number"],
+            "Дата_события": clean_val(row.get("EventDate")),
+            "Дата_публикации": clean_val(row.get("PubDate")),
+            "Дата_загрузки": load_date_str,
+            "Срез": slice_tag,
+            "Страна_реестр": clean_val(row.get("CountryRegion")),
+            "Статус_КИ": clean_val(row.get("OverallStatus")),
+            "Источник": row["Source"],
+            "Фаза": row["Phases"],
+            "Спонсор_или_Журнал": row["Sponsor"],
+            "Выборка_N": row["Enrollment"],
+            "Молекула": checked_ai["molecule_name"],
+            "Релевантность_болезни": int(bool(checked_ai["is_target_disease_relevant"])),
+            "Уже_в_Базе_РФ": in_rf,
+            "Новая_молекула": int(bool(checked_ai["is_novel_molecule"])),
+            "Таблетка_малая_молекула": int(checked_ai["modality"] == "small_molecule" and checked_ai["route"] == "oral"),
+            "Модальность": MODALITY_RU.get(checked_ai["modality"], checked_ai["modality"]),
+            "Способ_введения": ROUTE_RU.get(checked_ai["route"], checked_ai["route"]),
+            "DDI_или_симптоматика": int(bool(checked_ai["is_ddi_or_supportive_only"])),
+            "Целевая_когорта": COHORT_RU.get(checked_ai["target_cohort"], checked_ai["target_cohort"]),
+            "Оценка_Fit_0_5": fit_score,
+            "Правка_Python": guardrail_note,
+            "Цитата_из_текста": checked_ai["evidence_quote"],
+            "Вывод_ИИ": checked_ai["summary_ru"],
+            "Ссылка": row["Study URL"],
+            "Трек": track_name,
+        })
+
+    df_all_out = pd.DataFrame(results).sort_values(
+        by=["Оценка_Fit_0_5", "Таблетка_малая_молекула", "Новая_молекула"],
+        ascending=[False, False, False],
+    )
+    df_unique_mol = deduplicate_by_molecule(df_all_out)
+
+    conn = sqlite3.connect(DB_PATH)
+    df_all_out.to_sql("radar_all_records", conn, if_exists="replace", index=False)
+    df_unique_mol.to_sql("radar_unique_molecules", conn, if_exists="replace", index=False)
+    df_unique_mol.to_sql("radar_slices_history", conn, if_exists="append", index=False)
+    conn.close()
+
+    df_track1 = df_unique_mol[df_unique_mol["Трек"].str.startswith("Трек 1", na=False)]
+    df_track2 = df_unique_mol[df_unique_mol["Трек"].str.startswith("Трек 2", na=False)]
+
+    with pd.ExcelWriter(OUTPUT_EXCEL, engine="openpyxl") as writer:
+        df_track1.to_excel(writer, sheet_name="Трек_1_Производство", index=False)
+        df_track2.to_excel(writer, sheet_name="Трек_2_Исследования", index=False)
+        df_unique_mol.to_excel(writer, sheet_name="Все_уникальные_молекулы", index=False)
+        df_all_out.to_excel(writer, sheet_name="Все_записи_сырые", index=False)
+
+    slice_csv = f"radar_slice_{date_from}_{date_to}.csv"
+    df_unique_mol.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
+    df_unique_mol.to_csv(slice_csv, index=False, encoding="utf-8-sig")
+    print(f"\nГотово! Всего записей: {len(df_all_out)} -> Уникальных молекул: {len(df_unique_mol)}")
+    print(f"Трек 1 (Производство): {len(df_track1)} | Трек 2 (Исследования): {len(df_track2)}")
+    print(f"Сохранено в {OUTPUT_EXCEL}, {OUTPUT_CSV}, {slice_csv} и {DB_PATH}")
+
+
+if __name__ == "__main__":
+    main()
